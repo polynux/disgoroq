@@ -1,0 +1,95 @@
+# Voice engine: architecture decision
+
+Status: frozen on 2026-12-16. Change it only with a new dated section at the end.
+
+## Goal
+
+Talk to the bot in a Discord voice channel the way one talks to Gemini Live or
+ChatGPT voice: speech in, speech out, low latency, on msi (GTX 1060 6 GB,
+i7-8750H, 15 GB RAM). Typed messages must also be answerable in speech.
+Retraining the text model (Luciole, new DPO rounds) must not force retraining
+the voice parts.
+
+## Decision
+
+An "omni stack" in one Rust process, the voice engine, next to the Go bot.
+It is not an end-to-end omni model (Qwen-Omni, Moshi): those tie the voice
+parts to one set of LLM weights, so every change of the text model retrains them.
+
+```
+user speech (per-user Discord stream)
+  -> speech encoder + projector  --\
+                                    >-> Luciole (frozen, GGUF, llama.cpp) -> text tokens -> Pocket TTS fr -> PCM
+typed message --------------------/                                           \-> text reply in the channel
+```
+
+| Part | Choice | Runs on | Coupled to Luciole? |
+|---|---|---|---|
+| Discord I/O, DAVE, per-user streams | the Go bot, unchanged | msi CPU | no |
+| Text model | Luciole 1B (Nemotron arch) as GGUF via llama.cpp, used as a library (`llama-cpp-2` crate) | msi GPU | it is Luciole |
+| Speech in | audio encoder + small projector into Luciole's input embeddings; trained in `discord-ia-waldo` against the base Luciole, LLM frozen | msi GPU or CPU | input embedding space only |
+| Speech out | Kyutai Pocket TTS, `french` (6 layers), through the Rust runtime (`xn-ptts`, which the official `pocket-tts` binary is built on) | msi CPU | no: it reads text |
+| Voices | Pocket TTS voice files from `export-voice` (`.safetensors`, about 7 MB), registered at start, chosen per request | msi CPU | no |
+
+The Go bot keeps Discord. The engine replaces, in order, the Qwen TTS service
+(`tts-service/`), Ollama for the voice path, and the Whisper sidecar (`whisper/`).
+Its boundary is the one `voice/stt_client.go` and `voice/tts_client.go` use today.
+
+### Rejected
+
+- End-to-end omni or full-duplex models (Moshi, PersonaPlex, Qwen-Omni): 7B or
+  more, two-party only (a voice channel has many speakers), and retrained with
+  every text-model change.
+- Gradium Phonon for speech out: its Mimi and speaker encoders are not released
+  ("there is no public training code, and the Mimi and speaker encoders are not
+  released", xn-ptts README), so new voices need Gradium's paid API. French
+  weights are CC BY-NC 4.0.
+- `french_24l` Pocket TTS: about real time on msi, too slow.
+- Python or Go+cgo for the engine: PyTorch is dropping Pascal; Mimi and the TTS
+  have no Go implementation.
+- Fallback TTS if Pocket TTS stops fitting: NeuTTS Nano French (GGUF via llama.cpp,
+  clones from 3 to 15 s), then Qwen3-TTS 0.6B Base.
+
+## Measurements (2026-12-16)
+
+Pocket TTS `french`, a voice cloned locally from a 12.7 s clip of the owner,
+then exported and reloaded:
+
+| Machine | Runtime | Real-time factor | Step per 80 ms frame | Text prompt |
+|---|---|---|---|---|
+| msi (i7-8750H) | Rust binary 3.3.0 | 4.43-4.83x | 14-16 ms | 43-69 ms |
+| msi | Python (CPU torch) | 2.96-3.24x | 22-24 ms | about 70 ms |
+| msi | Python, `french_24l` | 0.98-1.01x | about 70 ms | about 265 ms |
+| dev PC | Rust binary 3.3.0 | 6.88x | 10 ms | 33 ms |
+
+Time to first audio in streaming mode is not measured yet. Whisper `small`
+read every generated sentence back correctly.
+
+## Constraints
+
+- msi GPU is Pascal (compute capability 6.1) on driver 580. CUDA 13 dropped
+  Pascal: build llama.cpp against CUDA 12.x. No bf16; fp16 is slow on this card.
+  Training happens on the dev PC (RTX 4070) or Colab, never on msi.
+- Pocket TTS weights are CC BY 4.0: credit Kyutai. Its terms forbid cloning a
+  voice without the speaker's consent. Voice files are private: keep them out of git.
+- The voice-cloning checkpoint is gated on Hugging Face (`kyutai/pocket-tts`);
+  the account that runs `export-voice` must have accepted its terms. Playing an
+  exported voice works without that.
+- The projector stays valid across Luciole fine-tunes only if those fine-tunes
+  leave Luciole's input embeddings unchanged. The fine-tune and DPO scripts in
+  `discord-ia-waldo` must freeze them, and an audio eval set must run on each new
+  Luciole version; retrain the projector only when its score drops.
+
+## Milestones
+
+1. **Speech out.** A `voice-engine/` Rust crate in this repo serving Pocket TTS
+   `french` with the registered voices, streaming 24 kHz PCM; a Go client behind
+   the `TTSClient` interface; the Qwen `tts-service` retired once it matches.
+   Measure time to first audio on msi.
+2. **Text in the engine.** Luciole loaded once through llama.cpp, tokens streamed
+   straight into the TTS, typed messages answered in speech.
+3. **Speech in.** Encoder and projector trained in `discord-ia-waldo` against the
+   frozen base Luciole, loaded by the engine; the Whisper sidecar retired.
+   First encoder: Whisper encoder (simplest); streaming alternative: Mimi.
+4. **Streaming listen.** Feed audio embeddings to Luciole while the user speaks,
+   then let the model detect the end of a turn instead of a fixed silence timeout.

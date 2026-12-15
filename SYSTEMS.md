@@ -36,6 +36,8 @@ Memory lets the bot carry forward useful user-specific context inside a guild wi
 
 ### Purpose
 
+The planned replacement of the STT/TTS services by one Rust voice engine is frozen in `docs/voice-engine.md`.
+
 Voice lets the bot join a Discord voice channel, listen for speech, transcribe it, generate a reply, and play that reply back as speech.
 
 ### Flow
