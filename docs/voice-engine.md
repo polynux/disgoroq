@@ -93,3 +93,28 @@ read every generated sentence back correctly.
    First encoder: Whisper encoder (simplest); streaming alternative: Mimi.
 4. **Streaming listen.** Feed audio embeddings to Luciole while the user speaks,
    then let the model detect the end of a turn instead of a fixed silence timeout.
+
+## Milestone 1 tasks (2026-12-16)
+
+Done when every box is ticked; the last two need the owner.
+
+- [ ] `voice-engine/` Rust crate (edition 2024, CPU only). The Pocket TTS model
+      code is vendored from `kyutai-labs/pocket-tts` `rust/` at v4.0.1 (MIT, credited
+      in the files), with the same pinned `ptts` fork and `xn` version.
+- [ ] Voices: `--voices-dir` holds `<name>.safetensors` files from `export-voice`,
+      all loaded at start; `--default-voice` names one. `voices/` is git-ignored.
+- [ ] HTTP API on localhost, one generation at a time:
+      - `GET /health` returns `{"sample_rate": 24000, "voices": [...]}`.
+      - `POST /v1/tts` with `{"text", "voice"}` streams raw PCM (s16le, mono,
+        24 kHz) as it is generated; 400 on empty text or an unknown voice; a client
+        that disconnects stops the generation.
+- [ ] `voice-engine bench`: time to first audio and real-time factor for a fixed
+      set of French sentences, so msi numbers can be compared run to run.
+- [ ] Go: an engine client behind `TTSClient`. The interface shrinks to what
+      the orchestrator uses with a CPU engine (streaming, whole-reply, close); the
+      Qwen client, load/unload/VRAM logic, `vram:` config and `tts-service/` are
+      deleted in the same change.
+- [ ] Tests: Go client against an `httptest` server; Rust API tests against a real
+      model, skipped when the weights are not cached.
+- [ ] Measure time to first audio and real-time factor on msi; record them here.
+- [ ] Owner: deploy on msi (service unit), then a voice session on a test guild.
