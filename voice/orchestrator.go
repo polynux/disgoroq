@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -684,7 +685,7 @@ func (o *Orchestrator) processBufferedAudio(guildID, userID string, conv *VoiceC
 			zap.Error(err))
 
 		// Check if STT is unavailable
-		if err == ErrSTTUnavailable {
+		if errors.Is(err, ErrSTTUnavailable) {
 			_ = o.manager.SendTextFallback(context.Background(), guildID,
 				"Je n'arrive pas à comprendre ce que tu dis. Peux-tu répéter?")
 		}

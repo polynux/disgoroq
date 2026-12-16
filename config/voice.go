@@ -25,11 +25,10 @@ type TTSConfig struct {
 	AlwaysSendText bool   `yaml:"always_send_text"` // Always send text response in chat (in addition to TTS)
 }
 
-// STTConfig contains speech-to-text configuration.
+// STTConfig configures speech to text through the voice engine (voice-engine/).
 type STTConfig struct {
-	SocketPath string `yaml:"socket_path"`
-	Model      string `yaml:"model"`
-	Language   string `yaml:"language"`
+	Endpoint  string `yaml:"endpoint"`   // Voice engine base URL (usually the TTS one)
+	TimeoutMs int    `yaml:"timeout_ms"` // Bound on one transcription (ms)
 }
 
 // AudioConfig contains audio processing configuration.
@@ -60,9 +59,8 @@ func GetVoiceConfigDefaults() VoiceConfig {
 			FallbackToText: true,
 		},
 		STT: STTConfig{
-			SocketPath: "/tmp/whisper.sock",
-			Model:      "tiny",
-			Language:   "fr",
+			Endpoint:  "http://127.0.0.1:8890",
+			TimeoutMs: 30000,
 		},
 		Audio: AudioConfig{
 			FrameSize:  960,   // 20ms at 48kHz

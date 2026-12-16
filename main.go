@@ -368,10 +368,9 @@ func main() {
 	// Initialize voice orchestrator if enabled
 	var voiceOrchestrator *voicepkg.Orchestrator
 	if cfg.Voice.Enabled {
-		sttClient := voicepkg.NewWhisperClient(voicepkg.WhisperConfig{
-			SocketPath: cfg.Voice.STT.SocketPath,
-			Model:      cfg.Voice.STT.Model,
-			Language:   cfg.Voice.STT.Language,
+		sttClient := voicepkg.NewEngineSTTClient(voicepkg.EngineSTTConfig{
+			Endpoint:  cfg.Voice.STT.Endpoint,
+			TimeoutMs: cfg.Voice.STT.TimeoutMs,
 		})
 		ttsClient := voicepkg.NewEngineTTSClient(voicepkg.EngineTTSConfig{
 			Endpoint:     cfg.Voice.TTS.Endpoint,
@@ -402,7 +401,7 @@ func main() {
 		)
 
 		logger.Info("Voice orchestrator initialized",
-			zap.String("stt_socket", cfg.Voice.STT.SocketPath),
+			zap.String("stt_endpoint", cfg.Voice.STT.Endpoint),
 			zap.String("tts_endpoint", cfg.Voice.TTS.Endpoint))
 	} else {
 		logger.Info("Voice chat disabled by configuration")

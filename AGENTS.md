@@ -60,7 +60,7 @@ DisgoroQ is a Go Discord bot with:
 
 - `main.go` is still large and centralizes a lot of wiring.
 - Some older tests are stale or blocked by driver/linker issues.
-- Voice behavior depends on the STT sidecar and the voice engine (`voice-engine/`) being reachable.
+- Voice behavior depends on the voice engine (`voice-engine/`) being reachable: it speaks and transcribes.
 - Horoscope scraping remains brittle because it depends on a third-party site.
 
 ## Useful Commands

@@ -647,7 +647,7 @@ func TestValidation(t *testing.T) {
 				Voice: VoiceConfig{
 					Enabled: true,
 					TTS:     TTSConfig{Endpoint: "http://localhost:8880", TimeoutMs: 1000},
-					STT:     STTConfig{SocketPath: "/tmp/whisper.sock"},
+					STT:     STTConfig{Endpoint: "http://127.0.0.1:8890", TimeoutMs: 1000},
 					Audio:   AudioConfig{SampleRate: 48000, Channels: 2, VADAmplitudeThreshold: 1.5},
 				},
 			},

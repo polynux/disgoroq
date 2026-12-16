@@ -386,9 +386,8 @@ func DefaultConfig() *Config {
 				FallbackToText: true,
 			},
 			STT: STTConfig{
-				SocketPath: "/tmp/whisper.sock",
-				Model:      "tiny",
-				Language:   "fr",
+				Endpoint:  "http://127.0.0.1:8890",
+				TimeoutMs: 30000,
 			},
 			Audio: AudioConfig{
 				FrameSize:  960,

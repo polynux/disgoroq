@@ -160,8 +160,8 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   no French; Vosk small is far less accurate; Kyutai STT 1B is bf16 and GPU-only.
 - Next (option B): train this FastConformer into a cache-aware streaming model on French data,
   LINAGORA as teacher. It also gives milestone 4 the streaming encoder it needs.
-- The Discord path still uses the Whisper client (`voice/stt_client.go`); it moves to the
-  engine's `/v1/stt` next, then `whisper/` is deleted.
+- The Discord path transcribes through the engine's `/v1/stt` too (`voice/stt_engine.go`,
+  `voice.stt.endpoint`); the Whisper client and `whisper/` are deleted.
 
 ## Voices: live reload and loudness (2026-12-16)
 

@@ -377,14 +377,11 @@ voice:
     fallback_to_text: true
 
   stt:
-    # Whisper.cpp Unix socket path
-    socket_path: "/tmp/whisper.sock"
+    # Voice engine base URL for speech to text (usually the same as voice.tts.endpoint)
+    endpoint: "http://127.0.0.1:8890"
 
-    # Whisper model (tiny, base, small, medium)
-    model: "tiny"
-
-    # Language code for transcription
-    language: "fr"
+    # Bound on one transcription (ms)
+    timeout_ms: 30000
 
   audio:
     # Audio frame size (samples per frame, 20ms at 48kHz = 960)

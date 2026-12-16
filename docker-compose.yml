@@ -1,5 +1,5 @@
-# Docker Compose for DisgoroQ voice services: the voice engine (speech out) and Whisper (speech
-# in). The bot runs on the host and reaches them on localhost. See docs/voice-engine.md.
+# Docker Compose for DisgoroQ's voice engine (speech out and speech in). The bot runs on the
+# host and reaches it on localhost. See docs/voice-engine.md.
 
 services:
   # ===========================================================================
@@ -25,50 +25,19 @@ services:
     profiles:
       - voice
 
-  # ===========================================================================
-  # Whisper.cpp STT Service (CPU)
-  # ===========================================================================
-  whisper:
-    build:
-      context: ./whisper
-      dockerfile: Dockerfile
-      args:
-        - MODEL=tiny
-    image: disgoroq-whisper:latest
-    container_name: disgoroq-whisper
-    environment:
-      - WHISPER_SOCKET_PATH=/tmp/sockets/whisper.sock
-      - WHISPER_MODEL=tiny
-      - WHISPER_LANGUAGE=fr
-    volumes:
-      # Mount host /tmp to container /tmp/sockets so socket is accessible on host at /tmp/whisper.sock
-      - /tmp/sockets:/tmp/sockets
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "test", "-S", "/tmp/sockets/whisper.sock"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
-    profiles:
-      - voice
-
 volumes:
   voice-engine-cache:
-    driver: local
-  whisper-sockets:
     driver: local
 
 # =============================================================================
 # Usage:
 #
-# Voice engine and Whisper:
+# Voice engine:
 #   docker compose --profile voice pull voice-engine
-#   docker compose --profile voice up -d voice-engine whisper
+#   docker compose --profile voice up -d voice-engine
 #
 # View logs:
 #   docker compose logs -f voice-engine
-#   docker compose logs -f whisper
 #
 # Check the engine:
 #   curl http://127.0.0.1:8890/health

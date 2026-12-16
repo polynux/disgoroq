@@ -39,3 +39,23 @@ func TestLiveEngineSpeaksFrench(t *testing.T) {
 	t.Logf("first audio after %v, %.2f s of audio in %v", firstAudio, seconds, time.Since(start))
 	assert.Greater(t, seconds, 1.0)
 }
+
+// The engine hears what it says: speech from /v1/tts, at 16 kHz as the bot sends Discord audio,
+// through the bot's speech-to-text client.
+func TestLiveEngineHearsItself(t *testing.T) {
+	url := os.Getenv("VOICE_ENGINE_URL")
+	if url == "" {
+		t.Skip("set VOICE_ENGINE_URL to a running voice engine with speech to text")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tts := NewEngineTTSClient(EngineTTSConfig{Endpoint: url, SampleRate: 24000, TimeoutMs: 10000})
+	speech, err := tts.Generate(ctx, &TTSRequest{Text: "Bonjour, on se retrouve ce soir pour jouer."})
+	require.NoError(t, err)
+
+	stt := NewEngineSTTClient(EngineSTTConfig{Endpoint: url, TimeoutMs: 10000})
+	text, err := stt.Transcribe(ctx, Resample(speech, 24000, 16000, 1))
+	require.NoError(t, err)
+	t.Logf("heard %q", text)
+	assert.Contains(t, text, "soir")
+}

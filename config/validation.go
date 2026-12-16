@@ -580,8 +580,11 @@ func (c *VoiceConfig) validate() error {
 	if c.Audio.VADAmplitudeThreshold < 0 || c.Audio.VADAmplitudeThreshold > 1 {
 		return fmt.Errorf("voice.audio.vad_amplitude_threshold must be between 0 and 1")
 	}
-	if strings.TrimSpace(c.STT.SocketPath) == "" {
-		return fmt.Errorf("voice.stt.socket_path is required when voice is enabled")
+	if strings.TrimSpace(c.STT.Endpoint) == "" {
+		return fmt.Errorf("voice.stt.endpoint is required when voice is enabled")
+	}
+	if c.STT.TimeoutMs <= 0 {
+		return fmt.Errorf("voice.stt.timeout_ms must be positive")
 	}
 	return nil
 }

@@ -59,22 +59,11 @@ var (
 
 // STTClient defines the interface for speech-to-text clients.
 type STTClient interface {
-	// Transcribe sends audio data for transcription and returns the text.
+	// Transcribe returns the text of one utterance: PCM, signed 16-bit little-endian mono at
+	// 16 kHz. ErrSTTUnavailable when the service cannot be reached.
 	Transcribe(ctx context.Context, audio []byte) (string, error)
 
-	// StartStreaming starts a streaming transcription session.
-	StartStreaming(ctx context.Context) error
-
-	// StopStreaming stops the streaming session and returns any remaining transcription.
-	StopStreaming() (string, error)
-
-	// SendAudio sends audio data to an active streaming session.
-	SendAudio(audio []byte) error
-
-	// IsConnected returns whether the client is connected to the STT service.
-	IsConnected() bool
-
-	// Close closes the connection to the STT service.
+	// Close releases the client's connections.
 	Close() error
 }
 
