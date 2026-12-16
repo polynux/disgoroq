@@ -2,3 +2,5 @@ target/
 voices/
 dist/
 stt-models/
+llm-models/*
+!llm-models/README.md

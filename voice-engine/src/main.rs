@@ -100,12 +100,12 @@ struct ServeArgs {
     port: u16,
     /// Speech-to-text model directory (model.int8.onnx and tokens.txt, from
     /// stt-export/export_linagora_ctc.py). Without it the engine only speaks.
-    #[arg(long, env = "VOICE_ENGINE_STT_DIR")]
-    stt_dir: Option<PathBuf>,
+    #[arg(long, env = "VOICE_ENGINE_STT_DIR", value_parser = optional_path, default_value = "", hide_default_value = true)]
+    stt_dir: OptionalPath,
     /// The chat-log model (Luciole) as a GGUF file, served on the Ollama-compatible
     /// /api/generate. Without it the engine only speaks and listens.
-    #[arg(long, env = "VOICE_ENGINE_LLM_MODEL")]
-    llm_model: Option<PathBuf>,
+    #[arg(long, env = "VOICE_ENGINE_LLM_MODEL", value_parser = optional_path, default_value = "", hide_default_value = true)]
+    llm_model: OptionalPath,
     /// Model layers on the GPU (0: CPU only).
     #[arg(long, env = "VOICE_ENGINE_LLM_GPU_LAYERS", default_value_t = 99)]
     llm_gpu_layers: u32,
@@ -141,6 +141,17 @@ struct ExportVoiceArgs {
     export_path: PathBuf,
 }
 
+/// A path option that an empty value leaves unset, as Compose's `${VAR:-}` passes one. (Clap's
+/// own path parser refuses an empty value, so the engine would not start.)
+#[derive(Clone)]
+struct OptionalPath(Option<PathBuf>);
+
+fn optional_path(value: &str) -> Result<OptionalPath, std::convert::Infallible> {
+    Ok(OptionalPath(
+        (!value.is_empty()).then(|| PathBuf::from(value)),
+    ))
+}
+
 fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
     let (config, origin) = Config::load(Some(&args.language), None)?;
     TtsModel::load(config, origin, &LoadOptions::default())
@@ -158,11 +169,13 @@ fn serve(args: ServeArgs) -> Result<()> {
     let voices = voice_dir.voices()?;
     let stt = args
         .stt_dir
+        .0
         .as_deref()
         .map(|dir| stt::Stt::load(dir, args.stt_threads))
         .transpose()?;
     let llm = args
         .llm_model
+        .0
         .clone()
         .map(|model_path| {
             llm::Llm::start(llm::LlmConfig {
@@ -225,5 +238,34 @@ fn main() -> ExitCode {
             log::error!("{e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(extra: &[&str]) -> ServeArgs {
+        let argv = ["voice-engine", "serve", "--voices-dir", "voices"];
+        let cli = Cli::try_parse_from(argv.iter().chain(extra)).expect("arguments parse");
+        match cli.command {
+            Command::Serve(args) => args,
+            _ => unreachable!("parsed a serve command"),
+        }
+    }
+
+    // Compose passes `${VAR:-}` as an empty value: the model stays off instead of failing to start.
+    #[test]
+    fn empty_model_paths_leave_the_models_off() {
+        let args = serve_args(&["--stt-dir", "", "--llm-model", ""]);
+        assert!(args.stt_dir.0.is_none());
+        assert!(args.llm_model.0.is_none());
+    }
+
+    #[test]
+    fn model_paths_are_kept() {
+        let args = serve_args(&["--stt-dir", "/stt/a", "--llm-model", "/llm/b.gguf"]);
+        assert_eq!(args.stt_dir.0, Some(PathBuf::from("/stt/a")));
+        assert_eq!(args.llm_model.0, Some(PathBuf::from("/llm/b.gguf")));
     }
 }

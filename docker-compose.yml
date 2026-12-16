@@ -1,29 +1,51 @@
-# Docker Compose for DisgoroQ's voice engine (speech out and speech in). The bot runs on the
-# host and reaches it on localhost. See docs/voice-engine.md.
+# Docker Compose for DisgoroQ's voice engine (speech out, speech in, and Luciole). The bot runs
+# on the host and reaches it on localhost. See docs/voice-engine.md.
+
+# Shared by the CPU and the NVIDIA GPU services. Both bind port 8890: start one of the two.
+x-voice-engine: &voice-engine
+  ports:
+    - "127.0.0.1:8890:8890"
+  environment:
+    # A <name> of voice-engine/voices/<name>.safetensors (readable by uid 10001); empty takes
+    # the first voice by name
+    - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-}
+    # Speech to text: `make stt-model` exports it to voice-engine/stt-models/
+    - VOICE_ENGINE_STT_DIR=/stt/linagora-ctc
+    # Luciole as a GGUF file in voice-engine/llm-models/, e.g. /llm/luciole.gguf; empty leaves
+    # the text model to Ollama. With it, point the bot's ai.ollama.url at http://127.0.0.1:8890
+    - VOICE_ENGINE_LLM_MODEL=${VOICE_ENGINE_LLM_MODEL:-}
+  volumes:
+    - ./voice-engine/voices:/voices:ro
+    - ./voice-engine/stt-models:/stt:ro
+    - ./voice-engine/llm-models:/llm:ro
+    - voice-engine-cache:/home/engine/.cache
+  restart: unless-stopped
 
 services:
   # ===========================================================================
-  # Voice engine (Pocket TTS, CPU)
+  # Voice engine on the CPU
   # ===========================================================================
   voice-engine:
+    <<: *voice-engine
+    container_name: disgoroq-voice-engine
     image: git.grossebeut.eu/polynux/disgoroq-voice-engine:latest
     build: ./voice-engine
-    container_name: disgoroq-voice-engine
-    ports:
-      - "127.0.0.1:8890:8890"
-    environment:
-      # A <name> of voice-engine/voices/<name>.safetensors (readable by uid 10001); empty takes
-      # the first voice by name
-      - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-}
-      # Speech to text: `make stt-model` exports it to voice-engine/stt-models/
-      - VOICE_ENGINE_STT_DIR=/stt/linagora-ctc
-    volumes:
-      - ./voice-engine/voices:/voices:ro
-      - ./voice-engine/stt-models:/stt:ro
-      - voice-engine-cache:/home/engine/.cache
-    restart: unless-stopped
     profiles:
       - voice
+
+  # ===========================================================================
+  # Voice engine with Luciole on an NVIDIA GPU (needs the NVIDIA container toolkit)
+  # ===========================================================================
+  voice-engine-gpu:
+    <<: *voice-engine
+    container_name: disgoroq-voice-engine-gpu
+    image: git.grossebeut.eu/polynux/disgoroq-voice-engine:cuda
+    build:
+      context: ./voice-engine
+      target: cuda
+    gpus: all
+    profiles:
+      - voice-gpu
 
 volumes:
   voice-engine-cache:
@@ -32,12 +54,12 @@ volumes:
 # =============================================================================
 # Usage:
 #
-# Voice engine:
-#   docker compose --profile voice pull voice-engine
+# Voice engine on the CPU, or on an NVIDIA GPU:
 #   docker compose --profile voice up -d voice-engine
+#   docker compose --profile voice-gpu up -d voice-engine-gpu
 #
 # View logs:
-#   docker compose logs -f voice-engine
+#   docker compose logs -f voice-engine      (or voice-engine-gpu)
 #
 # Check the engine:
 #   curl http://127.0.0.1:8890/health

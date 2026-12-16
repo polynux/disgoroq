@@ -185,7 +185,21 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   kind. On this PC's CPU, 0.3 to 0.7 s per reply; on the GPU it needs the `cuda` build.
 - llama.cpp's `common` library is left out: its static `std::regex` objects crashed at start
   against the ones in sherpa-onnx's prebuilt libraries (two libstdc++ builds in one binary).
-- The CUDA image (`docker build --target cuda`) is built with CUDA 12 for sm_61 (msi's GTX 1060)
-  and sm_89.
+- The CUDA image (`docker build --target cuda`, compose service `voice-engine-gpu`) is built
+  with CUDA 12 for sm_61 (msi's GTX 1060) and sm_89. The CUDA runtime and cuBLAS are linked into
+  the binary (0.85 GB), so the image is plain Ubuntu 22.04 (1.6 GB instead of 7.9 GB on the CUDA
+  runtime image) and takes only the driver from the host through the NVIDIA container runtime.
+- On this PC's RTX 4070 (all layers on the GPU): 17 to 110 ms per reply of 2 to 30 tokens, about
+  3.3 ms per token, against 0.3 to 0.7 s on the CPU. The live Go tests (speech, hearing itself,
+  a reply in completion mode) pass against the container.
+- On msi's GTX 1060, same Q4_K_S file as Ollama's, same prompt, ten replies each: the engine
+  12.9 ms per token and 153 ms per reply (median), Ollama 14.4 ms per token and 252 ms (replies of
+  different lengths). The engine with Luciole, both voice models and one voice takes 1.2 GB of
+  VRAM. From the prompt to the first 100 ms of speech, text then `/v1/tts`: 159 to 385 ms,
+  median 206 ms; the text is 73 to 249 ms of it, which is all that streaming tokens into the
+  voice could save.
+- An empty `VOICE_ENGINE_STT_DIR` or `VOICE_ENGINE_LLM_MODEL` leaves that model off (Compose
+  passes `${VAR:-}` as an empty value; clap refused it before). Luciole's GGUF goes in
+  `voice-engine/llm-models/`, mounted at `/llm`, and is ignored by git and Docker.
 - Not done yet: tokens streamed straight into the voice (the bot still asks for the whole reply,
   then sends it to `/v1/tts`).

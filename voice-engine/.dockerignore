@@ -2,3 +2,5 @@ target/
 voices/
 dist/
 stt-models/
+Dockerfile
+llm-models/
