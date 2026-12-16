@@ -1,6 +1,6 @@
-// Command voicetest is a local test page for the voice stack: send the bot a message, get its
+// Command voicetest is a local test page for the voice stack: talk to the bot (or type), get its
 // reply from the same AI service and voice prompt as a Discord voice turn, and hear it through
-// the voice engine. It never connects to Discord.
+// the voice engine, which also transcribes the microphone. It never connects to Discord.
 //
 //	make voicetest                      # then open http://127.0.0.1:8891
 //	make voicetest ARGS="-engine http://127.0.0.1:8890 -voice me-french"
@@ -51,6 +51,7 @@ type server struct {
 	prompt      string
 	temperature float32
 	maxTTSChars int
+	sttURL      string
 }
 
 func main() {
@@ -106,6 +107,7 @@ func main() {
 		prompt:      voice.RenderVoicePrompt(prompt, *botNick),
 		temperature: database.DefaultTemperature,
 		maxTTSChars: cfg.Voice.TTS.MaxTextLength,
+		sttURL:      engineWebSocketURL(cfg.Voice.TTS.Endpoint),
 	}
 
 	mux := http.NewServeMux()
@@ -116,6 +118,7 @@ func main() {
 	mux.HandleFunc("POST /api/reply", s.handleReply)
 	mux.HandleFunc("POST /api/speak", s.handleSpeak)
 	mux.HandleFunc("POST /api/reset", s.handleReset)
+	mux.HandleFunc("GET /api/listen", s.handleListen)
 
 	log.Printf("voicetest on http://%s (AI: %s, engine: %s)", *listen, service.Name(), cfg.Voice.TTS.Endpoint)
 	log.Fatal(http.ListenAndServe(*listen, mux))

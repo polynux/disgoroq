@@ -7,7 +7,7 @@
 <style>
   :root {
     --bg: #15161a; --panel: #1d1f25; --line: #2c2f38; --text: #e8e6e1; --muted: #9a978f;
-    --accent: #e0a458; --bot: #23262e; --user: #2f2a22; --error: #e07a6a;
+    --accent: #e0a458; --bot: #23262e; --user: #2f2a22; --error: #e07a6a; --live: #7fc29b;
     font-family: ui-sans-serif, system-ui, sans-serif;
   }
   * { box-sizing: border-box; }
@@ -22,17 +22,23 @@
   .empty { color: var(--muted); font-size: .9rem; line-height: 1.5; }
   .msg { max-width: 85%; padding: 10px 12px; border-radius: 10px; line-height: 1.45; white-space: pre-wrap; }
   .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.user.partial { opacity: .65; font-style: italic; }
   .msg.bot { align-self: flex-start; background: var(--bot); border: 1px solid var(--line); }
   .msg.error { align-self: stretch; color: var(--error); border: 1px solid var(--error); background: none; max-width: none; }
-  .meta { margin-top: 6px; font-size: .78rem; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .meta { margin-top: 6px; font-size: .78rem; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-style: normal; }
   .meta button { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; }
   form { display: flex; gap: 8px; align-items: flex-end; border-top: 1px solid var(--line); padding-top: 14px; }
   textarea { flex: 1; resize: none; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font: inherit; min-height: 44px; max-height: 140px; }
   textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .primary { background: var(--accent); color: #1a1408; border: none; border-radius: 8px; padding: 0 16px; height: 44px; font: inherit; font-weight: 600; cursor: pointer; }
   .primary:disabled { opacity: .5; cursor: default; }
-  .mic { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: not-allowed; font-size: 1.1rem; }
-  .hint { font-size: .78rem; color: var(--muted); margin: -6px 0 0; }
+  .mic { width: 44px; height: 44px; flex: none; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font-size: 1.1rem; position: relative; }
+  .mic:hover { border-color: var(--muted); }
+  .mic[aria-pressed="true"] { background: var(--live); border-color: var(--live); color: #0f1a13; }
+  .mic.hearing::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--live); animation: pulse 1s ease-out infinite; }
+  @keyframes pulse { from { opacity: 1; transform: scale(.95); } to { opacity: 0; transform: scale(1.25); } }
+  @media (prefers-reduced-motion: reduce) { .mic.hearing::after { animation: none; } }
+  .status { font-size: .78rem; color: var(--muted); margin: -6px 0 0; min-height: 1.2em; }
 </style>
 </head>
 <body>
@@ -43,15 +49,15 @@
   </header>
 
   <section id="log" aria-live="polite">
-    <p class="empty">Écris un message : le bot répond avec le même modèle et le même prompt vocal que sur Discord, puis lit sa réponse avec le moteur vocal. Rien n'est envoyé sur Discord.</p>
+    <p class="empty">Clique sur le micro et parle, ou écris un message : le bot répond avec le même modèle et le même prompt vocal que sur Discord, puis lit sa réponse avec le moteur vocal. Rien n'est envoyé sur Discord.</p>
   </section>
 
   <form id="form">
-    <button class="mic" type="button" disabled title="Micro : en attente du modèle de transcription" aria-label="Micro (bientôt)">🎙</button>
+    <button class="mic" id="mic" type="button" aria-pressed="false" aria-label="Conversation vocale" title="Conversation vocale">🎙</button>
     <textarea id="text" rows="1" placeholder="Ton message…" aria-label="Message" autofocus></textarea>
     <button class="primary" id="send" type="submit">Envoyer</button>
   </form>
-  <p class="hint">Entrée pour envoyer, Maj+Entrée pour aller à la ligne.</p>
+  <p class="status" id="status">Entrée pour envoyer, Maj+Entrée pour aller à la ligne.</p>
 </main>
 
 <script>
@@ -59,8 +65,12 @@ const log = document.getElementById('log');
 const form = document.getElementById('form');
 const input = document.getElementById('text');
 const send = document.getElementById('send');
-let audioCtx = null;
+const micButton = document.getElementById('mic');
+const statusLine = document.getElementById('status');
+let playCtx = null;
+let busy = false;
 
+// ---- conversation log ----
 function add(kind, text) {
   log.querySelector('.empty')?.remove();
   const el = document.createElement('div');
@@ -69,6 +79,12 @@ function add(kind, text) {
   log.appendChild(el);
   log.scrollTop = log.scrollHeight;
   return el;
+}
+
+function setText(el, text) {
+  const meta = el.querySelector('.meta');
+  el.textContent = text;
+  if (meta) el.appendChild(meta);
 }
 
 function meta(el, parts, replayText) {
@@ -83,6 +99,8 @@ function meta(el, parts, replayText) {
   }
 }
 
+function status(text) { statusLine.textContent = text; }
+
 async function post(path, body) {
   const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) {
@@ -93,16 +111,18 @@ async function post(path, body) {
   return res;
 }
 
-// Plays s16le mono PCM as it streams in; returns time to first audio and audio length.
+const seconds = (s) => s.toFixed(1).replace('.', ',');
+
+// ---- speaking: s16le mono PCM played as it streams in ----
 async function speak(text, el, keep) {
-  audioCtx ??= new AudioContext();
-  await audioCtx.resume();
+  playCtx ??= new AudioContext();
+  await playCtx.resume();
   const start = performance.now();
   const res = await post('/api/speak', { text });
   const rate = Number(res.headers.get('X-Sample-Rate')) || 24000;
   const reader = res.body.getReader();
   let first = null, carry = null, samples = 0;
-  let next = audioCtx.currentTime + 0.05;
+  let next = playCtx.currentTime + 0.05;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -112,42 +132,53 @@ async function speak(text, el, keep) {
     if (!bytes.length) continue;
     first ??= performance.now() - start;
     const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2);
-    const buf = audioCtx.createBuffer(1, pcm.length, rate);
+    const buf = playCtx.createBuffer(1, pcm.length, rate);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
-    const node = audioCtx.createBufferSource();
-    node.buffer = buf; node.connect(audioCtx.destination);
-    next = Math.max(next, audioCtx.currentTime);
+    const node = playCtx.createBufferSource();
+    node.buffer = buf; node.connect(playCtx.destination);
+    next = Math.max(next, playCtx.currentTime);
     node.start(next);
     next += buf.duration;
     samples += pcm.length;
-    meta(el, [...keep, `premier son ${Math.round(first)} ms`, `${(samples / rate).toFixed(1).replace('.', ',')} s d'audio`]);
+    meta(el, [...keep, `premier son ${Math.round(first)} ms`, `${seconds(samples / rate)} s d'audio`]);
   }
-  meta(el, [...keep, `premier son ${Math.round(first ?? 0)} ms`, `${(samples / rate).toFixed(1).replace('.', ',')} s d'audio`], text);
+  meta(el, [...keep, `premier son ${Math.round(first ?? 0)} ms`, `${seconds(samples / rate)} s d'audio`], text);
+  // Resolves once the reply has been heard, so the microphone does not pick it up.
+  const left = next - playCtx.currentTime;
+  if (left > 0) await new Promise(r => setTimeout(r, left * 1000 + 150));
+}
+
+// ---- one turn: the bot's reply to a text, typed or heard ----
+async function turn(text) {
+  busy = true; send.disabled = true;
+  const pending = add('bot', '…');
+  try {
+    status('Le bot réfléchit…');
+    const res = await post('/api/reply', { text });
+    const { reply, ai_ms } = await res.json();
+    setText(pending, reply || '(réponse vide)');
+    const keep = [`IA ${ai_ms} ms`];
+    meta(pending, keep);
+    if (reply) { status('Le bot parle…'); await speak(reply, pending, keep); }
+  } catch (err) {
+    pending.remove();
+    add('error', 'Erreur : ' + err.message);
+  } finally {
+    busy = false; send.disabled = false;
+  }
 }
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = input.value.trim();
-  if (!text || send.disabled) return;
+  if (!text || busy) return;
   input.value = '';
-  send.disabled = true;
   add('user', text);
-  const pending = add('bot', '…');
-  try {
-    const res = await post('/api/reply', { text });
-    const { reply, ai_ms } = await res.json();
-    pending.textContent = reply || '(réponse vide)';
-    const keep = [`IA ${ai_ms} ms`];
-    meta(pending, keep);
-    if (reply) await speak(reply, pending, keep);
-  } catch (err) {
-    pending.remove();
-    add('error', 'Erreur : ' + err.message);
-  } finally {
-    send.disabled = false;
-    input.focus();
-  }
+  listener?.pause();
+  await turn(text);
+  listener ? listener.resume() : status('');
+  input.focus();
 });
 
 input.addEventListener('keydown', (e) => {
@@ -157,6 +188,140 @@ input.addEventListener('keydown', (e) => {
 document.getElementById('reset').onclick = async () => {
   await post('/api/reset', {});
   log.replaceChildren(Object.assign(document.createElement('p'), { className: 'empty', textContent: 'Nouvelle conversation.' }));
+};
+
+// ---- listening: 16 kHz PCM to the engine, partial then final texts back ----
+const RATE = 16000;
+const FRAME = RATE / 10;          // 100 ms per message
+const SPEECH_RMS = 0.012;         // louder than this is speech
+const END_SILENCE_MS = 800;       // this much silence after speech ends the turn
+const PREROLL_FRAMES = 3;         // audio kept from before the speech started (300 ms)
+
+const worklet = `
+class Capture extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(${FRAME}); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.buf[this.n++] = ch[i];
+      if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice()); this.n = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor('capture', Capture);`;
+
+let listener = null;
+
+async function startListening() {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${scheme}://${location.host}/api/listen`);
+  ws.binaryType = 'arraybuffer';
+  await new Promise((ok, fail) => {
+    ws.onopen = ok;
+    ws.onerror = () => fail(new Error('transcription indisponible (le moteur a-t-il --stt-dir ?)'));
+  });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const ctx = new AudioContext({ sampleRate: RATE });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })));
+  const node = new AudioWorkletNode(ctx, 'capture');
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(mute).connect(ctx.destination);
+
+  let paused = false, speaking = false, lastVoice = 0, bubble = null, endedAt = 0;
+  const preroll = [];
+  const state = {
+    pause() { paused = true; speaking = false; preroll.length = 0; micButton.classList.remove('hearing'); },
+    resume() { paused = false; status('À toi, je t\'écoute…'); },
+    stop() {
+      node.port.onmessage = null;
+      stream.getTracks().forEach(t => t.stop());
+      ctx.close(); ws.close();
+      micButton.classList.remove('hearing');
+    },
+  };
+
+  node.port.onmessage = ({ data }) => {
+    if (paused || ws.readyState !== WebSocket.OPEN) return;
+    let sum = 0;
+    const pcm = new Int16Array(data.length);
+    for (let i = 0; i < data.length; i++) {
+      const v = Math.max(-1, Math.min(1, data[i]));
+      sum += v * v;
+      pcm[i] = v * 32767;
+    }
+    const now = performance.now();
+    if (Math.sqrt(sum / data.length) > SPEECH_RMS) {
+      if (!speaking) {
+        speaking = true;
+        micButton.classList.add('hearing');
+        status('Je t\'écoute…');
+        for (const frame of preroll.splice(0)) ws.send(frame); // the start of the first word
+      }
+      lastVoice = now;
+    }
+    if (!speaking) {
+      // Silence before the turn is not sent, but its last frames are kept.
+      preroll.push(pcm.buffer);
+      if (preroll.length > PREROLL_FRAMES) preroll.shift();
+      return;
+    }
+    ws.send(pcm.buffer);
+    if (now - lastVoice > END_SILENCE_MS) {
+      ws.send(JSON.stringify({ type: 'end' }));
+      endedAt = now;
+      state.pause();
+      status('Transcription…');
+    }
+  };
+
+  ws.onmessage = async ({ data }) => {
+    const event = JSON.parse(data);
+    if (event.type === 'partial') {
+      if (event.text) {
+        bubble ??= add('user partial', '');
+        setText(bubble, event.text);
+      }
+    } else if (event.type === 'final') {
+      const heard = event.text;
+      const el = bubble ?? (heard ? add('user', '') : null);
+      bubble = null;
+      if (!heard) { el?.remove(); state.resume(); return; }
+      el.classList.remove('partial');
+      setText(el, heard);
+      meta(el, [`transcrit en ${event.decode_ms} ms`, `fin de parole → texte ${Math.round(performance.now() - endedAt)} ms`]);
+      await turn(heard);
+      if (listener === state) state.resume();
+    } else if (event.type === 'error') {
+      add('error', 'Transcription : ' + event.error);
+    }
+  };
+  ws.onclose = () => { if (listener === state) stopListening('Connexion au moteur perdue.'); };
+
+  state.resume();
+  return state;
+}
+
+function stopListening(message) {
+  listener?.stop();
+  listener = null;
+  micButton.setAttribute('aria-pressed', 'false');
+  status(message || '');
+}
+
+micButton.onclick = async () => {
+  if (listener) { stopListening('Micro coupé.'); return; }
+  micButton.setAttribute('aria-pressed', 'true');
+  try {
+    listener = await startListening();
+    if (busy) listener.pause();
+  } catch (err) {
+    stopListening();
+    add('error', 'Micro : ' + err.message);
+  }
 };
 </script>
 </body>
