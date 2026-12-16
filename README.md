@@ -128,6 +128,7 @@ Security note: keep `server.secret_key` private. If a real secret key was pasted
 
 - Voice is optional and disabled by default.
 - Voice requires the external STT socket service and the voice engine (`voice-engine/`, see `docs/voice-engine.md`) configured under `voice` in `config.yaml`.
+- Voices: `make voice CLIP=clip.wav NAME=my-voice` clones one into `voice-engine/voices/` (10 to 30 s of clean speech, with the speaker's consent); `make voicetest` opens a local page to talk to the bot without Discord.
 - The build and test workflow expects the local `libdave` pkg-config path used by the Makefile.
 - Per-guild voice usage is still gated by stored `voice_enabled` settings.
 
