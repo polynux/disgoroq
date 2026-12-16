@@ -9,6 +9,9 @@
 //!   stops its generation.
 //! - `POST /v1/stt` with raw PCM (s16le, mono, 16 kHz, at most 30 s): `{"text", "audio_ms",
 //!   "decode_ms"}`. 503 when the engine runs without a speech-to-text model.
+//! - `POST /api/generate`: the subset of Ollama's API the bot uses for Luciole in completion
+//!   mode (raw prompt, not streamed; options num_predict, temperature, top_k, top_p,
+//!   repeat_penalty, repeat_last_n, stop, seed), answered by `llm.rs`. 503 without a model.
 //! - `GET /v1/stt/stream`, a WebSocket: binary messages carry PCM as above; the engine answers
 //!   `{"type": "partial", "text"}` as the audio grows, and `{"type": "final", "text",
 //!   "audio_ms", "decode_ms"}` after the client sends `{"type": "end"}` (or after 30 s of
@@ -16,6 +19,7 @@
 
 use crate::Backend;
 use crate::defaults::MAX_TOKEN_PER_CHUNK;
+use crate::llm::{DoneReason, GenerateRequest, Llm, Sampling};
 use crate::loudness::{Limiter, gain_for, speech_level_db};
 use crate::model::{TtsModel, VoiceState};
 use crate::pcm::f32_to_s16le;
@@ -100,6 +104,7 @@ pub struct Engine {
     stt: Option<Arc<Stt>>,
     /// The loudness every voice is brought to, in LUFS.
     target_lufs: f32,
+    llm: Option<Llm>,
 }
 
 impl Engine {
@@ -108,6 +113,7 @@ impl Engine {
         voices: EngineVoices,
         stt: Option<Stt>,
         target_lufs: f32,
+        llm: Option<Llm>,
     ) -> Self {
         Self {
             model,
@@ -115,6 +121,7 @@ impl Engine {
             generation: Mutex::new(()),
             stt: stt.map(Arc::new),
             target_lufs,
+            llm,
         }
     }
 
@@ -176,6 +183,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/tts", post(tts))
         .route("/v1/stt", post(stt_once))
         .route("/v1/stt/stream", get(stt_stream))
+        .route("/api/generate", post(ollama_generate))
         .with_state(engine)
 }
 
@@ -210,6 +218,103 @@ async fn health(State(engine): State<Arc<Engine>>) -> Json<Health> {
         default_voice: voices.default_name().to_string(),
         stt: engine.stt.is_some(),
     })
+}
+
+/// What the bot sends Ollama for a completion; other fields are ignored.
+#[derive(Deserialize)]
+struct OllamaGenerateRequest {
+    #[serde(default)]
+    model: String,
+    prompt: String,
+    #[serde(default)]
+    raw: bool,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    options: OllamaOptions,
+}
+
+#[derive(Deserialize, Default)]
+struct OllamaOptions {
+    num_predict: Option<i64>,
+    temperature: Option<f32>,
+    top_k: Option<i32>,
+    top_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    repeat_last_n: Option<i32>,
+    stop: Option<Vec<String>>,
+    seed: Option<i64>,
+}
+
+/// Ollama's default when a request sets no num_predict.
+const OLLAMA_DEFAULT_PREDICT: usize = 128;
+
+fn ollama_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+}
+
+async fn ollama_generate(
+    State(engine): State<Arc<Engine>>,
+    request: Result<Json<OllamaGenerateRequest>, JsonRejection>,
+) -> Response {
+    let Some(llm) = engine.llm.as_ref() else {
+        return ollama_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no language model: start the engine with --llm-model",
+        );
+    };
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return ollama_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    if request.stream == Some(true) {
+        return ollama_error(
+            StatusCode::BAD_REQUEST,
+            "streaming is not supported: send \"stream\": false",
+        );
+    }
+    if !request.raw {
+        return ollama_error(
+            StatusCode::BAD_REQUEST,
+            "only raw prompts: the engine applies no template",
+        );
+    }
+    let defaults = Sampling::default();
+    let options = request.options;
+    let generate = GenerateRequest {
+        prompt: request.prompt,
+        max_tokens: options
+            .num_predict
+            .filter(|&n| n > 0)
+            .map_or(OLLAMA_DEFAULT_PREDICT, |n| n as usize),
+        sampling: Sampling {
+            temperature: options.temperature.unwrap_or(defaults.temperature),
+            top_k: options.top_k.unwrap_or(defaults.top_k),
+            top_p: options.top_p.unwrap_or(defaults.top_p),
+            repeat_penalty: options.repeat_penalty.unwrap_or(defaults.repeat_penalty),
+            repeat_last_n: options.repeat_last_n.unwrap_or(defaults.repeat_last_n),
+            stop: options.stop.unwrap_or(defaults.stop),
+        },
+        seed: options.seed.map(|seed| seed as u32),
+    };
+    match llm.generate(generate).await {
+        Ok(generated) => Json(serde_json::json!({
+            "model": if request.model.is_empty() { llm.name.clone() } else { request.model },
+            "response": generated.text,
+            "done": true,
+            "done_reason": match generated.done_reason {
+                DoneReason::Stop => "stop",
+                DoneReason::Length => "length",
+            },
+            "prompt_eval_count": generated.prompt_tokens,
+            "eval_count": generated.completion_tokens,
+        }))
+        .into_response(),
+        Err(e) => {
+            log::error!("Generation failed: {e:#}");
+            ollama_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        }
+    }
 }
 
 fn stt_unavailable() -> Response {
@@ -468,7 +573,7 @@ mod tests {
             let voice = calibrate(&model, state, TARGET).unwrap();
             let voices = Voices::new(vec![("estelle".to_string(), voice)], "estelle").unwrap();
             let stt = stt_dir.map(|dir| Stt::load(&dir, 2).unwrap());
-            Arc::new(Engine::new(model, voices, stt, TARGET))
+            Arc::new(Engine::new(model, voices, stt, TARGET, None))
         })
         .await
         .unwrap();
@@ -703,7 +808,7 @@ mod tests {
             .unwrap();
             let voices = voice_dir.voices().unwrap();
             (
-                Arc::new(Engine::new(model, voices, None, TARGET)),
+                Arc::new(Engine::new(model, voices, None, TARGET, None)),
                 voice_dir,
             )
         })
@@ -797,5 +902,119 @@ mod tests {
         );
         let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(peak <= crate::loudness::CEILING + 1e-3, "peak {peak}");
+    }
+
+    /// The language model for the tests that need one (a GGUF path).
+    fn llm_model() -> Option<std::path::PathBuf> {
+        std::env::var_os("VOICE_ENGINE_LLM_MODEL").map(Into::into)
+    }
+
+    async fn start_with_llm(model_path: Option<std::path::PathBuf>) -> String {
+        let engine = tokio::task::spawn_blocking(move || {
+            let (config, origin) = crate::config::Config::load(Some("french"), None).unwrap();
+            let model =
+                TtsModel::load(config, origin, &crate::model::LoadOptions::default()).unwrap();
+            let state = model.get_state_for_audio_prompt("estelle", false).unwrap();
+            let voice = calibrate(&model, state, TARGET).unwrap();
+            let voices = Voices::new(vec![("estelle".to_string(), voice)], "estelle").unwrap();
+            let llm = model_path.map(|model_path| {
+                Llm::start(crate::llm::LlmConfig {
+                    model_path,
+                    n_ctx: 1024,
+                    gpu_layers: 0,
+                    threads: 4,
+                })
+                .unwrap()
+            });
+            Arc::new(Engine::new(model, voices, None, TARGET, llm))
+        })
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(engine)).await.unwrap() });
+        url
+    }
+
+    async fn generate(url: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{url}/api/generate"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.json().await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn generate_needs_a_model() {
+        if !enabled() {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1");
+            return;
+        }
+        let url = start_with_llm(None).await;
+        let (status, body) = generate(&url, serde_json::json!({"prompt": "a:", "raw": true})).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("--llm-model"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_ollama_raw_generate_requests() {
+        let Some(model_path) = llm_model().filter(|_| enabled()) else {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1 and VOICE_ENGINE_LLM_MODEL");
+            return;
+        };
+        let url = start_with_llm(Some(model_path)).await;
+        let prompt = "juja: yo tout le monde\njuja: vous faites quoi ce soir ?\nfeunboy:";
+        let request = |options: serde_json::Value| serde_json::json!({"model": "luciole", "prompt": prompt, "raw": true, "stream": false, "options": options});
+
+        // As the bot asks: one line, at most 64 tokens.
+        let (status, body) = generate(
+            &url,
+            request(serde_json::json!({"num_predict": 64, "stop": ["\n"], "seed": 7})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "luciole");
+        assert_eq!(body["done"], true);
+        let text = body["response"].as_str().unwrap();
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(body["prompt_eval_count"].as_u64().unwrap() > 5, "{body}");
+        let reason = body["done_reason"].as_str().unwrap();
+        assert!(reason == "stop" || reason == "length", "{body}");
+
+        // A seed gives the same reply again.
+        let (_, again) = generate(
+            &url,
+            request(serde_json::json!({"num_predict": 64, "stop": ["\n"], "seed": 7})),
+        )
+        .await;
+        assert_eq!(again["response"], body["response"]);
+
+        // num_predict caps the reply and says so.
+        let (_, short) = generate(
+            &url,
+            request(serde_json::json!({"num_predict": 2, "stop": [], "seed": 7})),
+        )
+        .await;
+        assert!(short["eval_count"].as_u64().unwrap() <= 2, "{short}");
+        if short["eval_count"] == 2 {
+            assert_eq!(short["done_reason"], "length", "{short}");
+        }
+
+        for (body, needle) in [
+            (
+                serde_json::json!({"prompt": prompt, "raw": true, "stream": true}),
+                "streaming",
+            ),
+            (serde_json::json!({"prompt": prompt}), "raw"),
+        ] {
+            let (status, answer) = generate(&url, body).await;
+            assert_eq!(status, 400, "{answer}");
+            assert!(
+                answer["error"].as_str().unwrap().contains(needle),
+                "{answer}"
+            );
+        }
     }
 }

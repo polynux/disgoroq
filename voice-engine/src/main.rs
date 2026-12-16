@@ -3,6 +3,7 @@
 
 mod api;
 mod bench;
+mod llm;
 mod loudness;
 mod normalize;
 mod pcm;
@@ -101,6 +102,16 @@ struct ServeArgs {
     /// stt-export/export_linagora_ctc.py). Without it the engine only speaks.
     #[arg(long, env = "VOICE_ENGINE_STT_DIR")]
     stt_dir: Option<PathBuf>,
+    /// The chat-log model (Luciole) as a GGUF file, served on the Ollama-compatible
+    /// /api/generate. Without it the engine only speaks and listens.
+    #[arg(long, env = "VOICE_ENGINE_LLM_MODEL")]
+    llm_model: Option<PathBuf>,
+    /// Model layers on the GPU (0: CPU only).
+    #[arg(long, env = "VOICE_ENGINE_LLM_GPU_LAYERS", default_value_t = 99)]
+    llm_gpu_layers: u32,
+    /// Context size in tokens (Luciole's Modelfile: 1024).
+    #[arg(long, env = "VOICE_ENGINE_LLM_CTX", default_value_t = 1024)]
+    llm_ctx: u32,
     /// CPU threads of the speech-to-text model.
     #[arg(long, env = "VOICE_ENGINE_STT_THREADS", default_value_t = 4)]
     stt_threads: i32,
@@ -150,7 +161,19 @@ fn serve(args: ServeArgs) -> Result<()> {
         .as_deref()
         .map(|dir| stt::Stt::load(dir, args.stt_threads))
         .transpose()?;
-    let engine = Arc::new(api::Engine::new(model, voices, stt, args.loudness));
+    let llm = args
+        .llm_model
+        .clone()
+        .map(|model_path| {
+            llm::Llm::start(llm::LlmConfig {
+                model_path,
+                n_ctx: args.llm_ctx,
+                gpu_layers: args.llm_gpu_layers,
+                threads: DEFAULT_NUM_THREADS as i32,
+            })
+        })
+        .transpose()?;
+    let engine = Arc::new(api::Engine::new(model, voices, stt, args.loudness, llm));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

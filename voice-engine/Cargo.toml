@@ -30,6 +30,7 @@ reqwest = { version = "0.13", features = ["blocking"] }
 safetensors = "0.7"
 sentencepiece = { version = "0.14", features = ["static"], optional = true }
 sherpa-onnx = "2.0.4"
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -41,6 +42,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "syn
 tokio-stream = "0.1"
 
 [features]
+# Luciole on an NVIDIA GPU (needs a CUDA toolkit; CUDA 12 for Pascal cards such as msi's GTX 1060).
+cuda = ["llama-cpp-2/cuda"]
 # The 6 small English Pocket TTS models use a SentencePiece tokenizer. Its protobuf clashes with
 # ONNX Runtime's in sherpa-onnx at link time, so it is off: the French model does not need it.
 sentencepiece = ["dep:sentencepiece"]
