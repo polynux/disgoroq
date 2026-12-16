@@ -41,6 +41,13 @@ type MessageHandler struct {
 	replySlots     chan struct{}
 	replyLocks     sync.Map // per channel: one reply generated at a time
 	rateLimitLocks sync.Map // per guild: the rate-limit check and update are atomic
+	replySpeaker   ReplySpeaker
+}
+
+// ReplySpeaker says a typed reply aloud when its channel belongs to a voice session
+// (voice.Orchestrator).
+type ReplySpeaker interface {
+	SpeakReply(ctx context.Context, guildID, channelID, text string)
 }
 
 const maxConcurrentMessageReplies = 4
@@ -68,6 +75,11 @@ func (h *MessageHandler) currentTriggerWords() []string {
 
 func (h *MessageHandler) currentVotesConfig() config.VotesConfig {
 	return h.runtime.Current().Votes
+}
+
+// SetReplySpeaker has AI replies said aloud in the voice session their channel belongs to.
+func (h *MessageHandler) SetReplySpeaker(speaker ReplySpeaker) {
+	h.replySpeaker = speaker
 }
 
 // SetMediaLibrary attaches the media library service used for asynchronous live indexing.
@@ -451,6 +463,9 @@ func (h *MessageHandler) handleMessageReply(client *bot.Client, m discord.Messag
 			zap.String("provider", providerName),
 			zap.Error(err))
 		return
+	}
+	if h.replySpeaker != nil && m.GuildID != nil {
+		go h.replySpeaker.SpeakReply(context.Background(), m.GuildID.String(), m.ChannelID.String(), response.Content)
 	}
 	votesCfg := h.currentVotesConfig()
 	if votesCfg.Enabled && rand.Float64() < votesCfg.Probability && m.GuildID != nil && createdMessage != nil {

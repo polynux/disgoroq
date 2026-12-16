@@ -380,16 +380,50 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 	return o.Speak(ctx, guildID, response.Content)
 }
 
+// SpeakReply says a reply the bot typed in a text channel, when that channel belongs to the
+// guild's voice session: the text channel the session posts to, or the voice channel's own chat.
+// The reply is already in the channel, so no text is sent, not even as a fallback. A voice turn
+// in progress goes first: the typed reply then stays text only.
+func (o *Orchestrator) SpeakReply(ctx context.Context, guildID, channelID, text string) {
+	o.sessionsMu.RLock()
+	conv, exists := o.sessions[guildID]
+	o.sessionsMu.RUnlock()
+	if !exists {
+		return
+	}
+	session, inVoice := o.manager.GetSession(guildID)
+	if channelID != conv.TextChannelID && !(inVoice && channelID == session.ChannelID) {
+		return
+	}
+	if !o.beginProcessing(conv) {
+		logger.Info("Typed reply not spoken: a voice turn is in progress",
+			zap.String("guild_id", guildID))
+		return
+	}
+	defer o.endProcessing(conv)
+	if err := o.speak(ctx, guildID, text, false); err != nil {
+		logger.Warn("Typed reply not spoken",
+			zap.String("guild_id", guildID),
+			zap.Error(err))
+	}
+}
+
 // Speak generates TTS audio and plays it in the voice channel.
 // Uses streaming generation when StaticMode is false (recommended for lower latency),
 // or static generation when StaticMode is true.
 func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
+	return o.speak(ctx, guildID, text, true)
+}
+
+// speak says text; sendText posts it to the session's text channel too (AlwaysSendText), and as
+// the fallback when speech fails (FallbackToText).
+func (o *Orchestrator) speak(ctx context.Context, guildID, text string, sendText bool) error {
 	logger.Info("Speak() called",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)),
 		zap.Bool("static_mode", o.config.TTS.StaticMode))
 
-	ttsText := o.limitTTSText(text)
+	ttsText := o.limitTTSText(SpeechText(text))
 	if ttsText == "" {
 		return nil
 	}
@@ -408,7 +442,7 @@ func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
 	}()
 
 	// Send text to chat first if AlwaysSendText is enabled
-	if o.config.TTS.AlwaysSendText {
+	if sendText && o.config.TTS.AlwaysSendText {
 		if err := o.manager.SendTextFallback(context.Background(), guildID, text); err != nil {
 			logger.Warn("Failed to send text fallback",
 				zap.String("guild_id", guildID),
@@ -426,14 +460,14 @@ func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
 
 	// Use streaming mode for lower latency, or fallback to static mode
 	if !o.config.TTS.StaticMode {
-		return o.speakStreaming(ctx, guildID, text, ttsText)
+		return o.speakStreaming(ctx, guildID, text, ttsText, sendText)
 	}
-	return o.speakStatic(ctx, guildID, text, ttsText)
+	return o.speakStatic(ctx, guildID, text, ttsText, sendText)
 }
 
 // speakStreaming generates audio with real-time streaming for lower latency.
 // Playback starts with the first chunk instead of waiting for the whole reply.
-func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsText string) error {
+func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsText string, sendText bool) error {
 	logger.Info("Using streaming TTS mode",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
@@ -455,7 +489,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 			zap.String("guild_id", guildID))
 
 		// Fallback to static mode
-		return o.speakStatic(ctx, guildID, text, ttsText)
+		return o.speakStatic(ctx, guildID, text, ttsText, sendText)
 	}
 
 	logger.Info("TTS streaming started, playing audio",
@@ -468,7 +502,9 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 			zap.String("guild_id", guildID))
 
 		// Fallback to text
-		o.sendTTSFallback(guildID, text)
+		if sendText {
+			o.sendTTSFallback(guildID, text)
+		}
 		return fmt.Errorf("audio playback failed: %w", err)
 	}
 
@@ -476,7 +512,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 }
 
 // speakStatic generates complete audio before playing (legacy mode).
-func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText string) error {
+func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText string, sendText bool) error {
 	logger.Info("Using static TTS mode",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
@@ -498,7 +534,9 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 			zap.String("text", truncateText(text, 50)))
 
 		// Fallback to text
-		o.sendTTSFallback(guildID, text)
+		if sendText {
+			o.sendTTSFallback(guildID, text)
+		}
 		return fmt.Errorf("TTS generation failed: %w", err)
 	}
 
@@ -514,7 +552,9 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 			zap.String("guild_id", guildID))
 
 		// Fallback to text
-		o.sendTTSFallback(guildID, text)
+		if sendText {
+			o.sendTTSFallback(guildID, text)
+		}
 		return fmt.Errorf("audio playback failed: %w", err)
 	}
 

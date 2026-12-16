@@ -44,7 +44,14 @@ services:
     build:
       context: ./voice-engine
       target: cuda
-    gpus: all
+    # `gpus: all` in newer Compose; this form also works on msi's Compose 2.5
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     profiles:
       - voice-gpu
 

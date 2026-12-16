@@ -202,5 +202,23 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   an empty path before). In Compose, `VOICE_ENGINE_STT_DIR` defaults to `/stt/linagora-ctc` and
   `VOICE_ENGINE_LLM_MODEL` to empty. Luciole's GGUF goes in
   `voice-engine/llm-models/`, mounted at `/llm`, and is ignored by git and Docker.
-- Not done yet: tokens streamed straight into the voice (the bot still asks for the whole reply,
-  then sends it to `/v1/tts`).
+- Tokens streamed straight into the voice: postponed (decision 2026-12-16). Pocket TTS needs a
+  whole sentence before it speaks and Luciole replies in one short line, so streaming could only
+  save the text time (73 to 249 ms on msi). The bot asks for the whole reply, then streams its
+  audio from `/v1/tts`.
+
+## Milestone 2, second slice: typed messages answered in speech (2026-12-16)
+
+- While the bot is in a voice channel, each AI reply it types in the session's text channel, or
+  in the voice channel's own chat, is said aloud too (`Orchestrator.SpeakReply`, called by the
+  message handler). The text is already in the channel: nothing is posted again, not even as a
+  fallback when speech fails. A voice turn in progress goes first; the typed reply then stays
+  text only.
+- Every reply, spoken or typed, goes through `SpeechText` before the TTS: links, Discord
+  mentions and custom emojis, emoji shortcodes, emojis and markdown marks are dropped (a reply
+  that is only a GIF link says nothing).
+- Compose describes the GPU with `deploy.resources.reservations.devices`: msi runs Compose 2.5,
+  which predates `gpus:`.
+- Deployed on msi (2026-12-16): `voice-engine-gpu` from the registry's `:cuda` image, Luciole's
+  GGUF copied from Ollama's blob into `voice-engine/llm-models/`, the bot's `ai.ollama.url` on
+  the engine (embeddings stay on Ollama), voice turned on with `me-french`.

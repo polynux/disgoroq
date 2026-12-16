@@ -393,6 +393,9 @@ func main() {
 			VoiceSystemPrompt: cfg.Voice.VoiceSystemPrompt,
 		})
 
+		// Typed AI replies in a voice session's channels are said aloud too.
+		messageHandler.SetReplySpeaker(voiceOrchestrator)
+
 		// Add voice state handler for auto-join
 		voiceHandler := handlers.NewVoiceHandler(voiceOrchestrator, repo, client)
 		client.AddEventListeners(
