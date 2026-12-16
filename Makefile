@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-integration test-all run build voicetest clean help
+.PHONY: test test-unit test-integration test-all run build voicetest voice clean help
 
 # go-libsql ships an archive with LLVM bitcode, which Go 1.26+ refuses to link
 # ("disallowed LTO section"): build with the go.mod version until it is upgraded.
@@ -36,6 +36,9 @@ voicetest:
 	@echo "Voice test page on http://127.0.0.1:8891 ..."
 	@PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)" CGO_CFLAGS="$(CGO_CFLAGS)" go run ./cmd/voicetest $(ARGS)
 
+voice:
+	@voice-engine/make-voice.sh "$(CLIP)" "$(NAME)"
+
 clean:
 	@echo "Cleaning build artifacts..."
 	@rm -f disgoroq
@@ -50,5 +53,6 @@ help:
 	@echo "  run        - Run the bot with local database"
 	@echo "  build      - Build the bot binary"
 	@echo "  voicetest  - Run the voice test page (ARGS=\"-voice me-french\" to pass flags)"
+	@echo "  voice      - Clone a voice: make voice CLIP=clip.wav NAME=my-voice"
 	@echo "  clean      - Remove build artifacts"
 	@echo "  help       - Show this help message"
