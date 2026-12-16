@@ -143,3 +143,22 @@ A binary built on the dev PC (Arch) needs glibc 2.43 and does not run on msi:
 build on msi. The SentencePiece tokenizer needs CMake, which msi lacks; a CMake
 from pip in a virtualenv is enough (`pip install cmake`). The build takes about
 4 minutes with `-j 6`.
+
+## Speech to text before milestone 3 (2026-12-16)
+
+The Whisper sidecar is dropped now instead of at milestone 3: the engine transcribes speech
+itself with LINAGORA's French FastConformer (`linagora/linto_stt_fr_fastconformer`, 115M,
+CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONNX int8 (126 MB,
+`make stt-model`) and run with sherpa-onnx on the CPU.
+
+- Speed: about 19 ms per second of audio on msi (240 ms for 12.7 s), 12 ms on the dev PC.
+- The model is not a streaming one. `/v1/stt/stream` re-transcribes the growing utterance every
+  400 ms of new audio for partial texts, then once more for the final text: 44 ms after the end
+  of speech in the test page.
+- Rejected: multilingual streaming models (Nemotron 3.5 Streaming 0.6B, Parakeet v3 0.6B):
+  their size is the shared encoder, so dropping languages would save about 3%; Moonshine has
+  no French; Vosk small is far less accurate; Kyutai STT 1B is bf16 and GPU-only.
+- Next (option B): train this FastConformer into a cache-aware streaming model on French data,
+  LINAGORA as teacher. It also gives milestone 4 the streaming encoder it needs.
+- The Discord path still uses the Whisper client (`voice/stt_client.go`); it moves to the
+  engine's `/v1/stt` next, then `whisper/` is deleted.
