@@ -8,7 +8,7 @@ DisgoroQ is a Go Discord bot with AI chat, image-aware context, guild-scoped mem
 - A Discord bot token
 - GROQ API access, a reachable Ollama instance, an OpenCode Go API key, or an OpenRouter API key depending on `ai.primary_provider`
 - A configured database
-- For voice: `libdave`, the STT sidecar, and the TTS service
+- For voice: `libdave`, the STT sidecar, and the voice engine (`voice-engine/`, Rust, CPU)
 
 ## Configuration
 
@@ -127,7 +127,7 @@ Security note: keep `server.secret_key` private. If a real secret key was pasted
 ## Voice
 
 - Voice is optional and disabled by default.
-- Voice requires the external STT socket service and TTS HTTP service configured under `voice` in `config.yaml`.
+- Voice requires the external STT socket service and the voice engine (`voice-engine/`, see `docs/voice-engine.md`) configured under `voice` in `config.yaml`.
 - The build and test workflow expects the local `libdave` pkg-config path used by the Makefile.
 - Per-guild voice usage is still gated by stored `voice_enabled` settings.
 

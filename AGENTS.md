@@ -29,6 +29,7 @@ DisgoroQ is a Go Discord bot with:
 | Guild settings | `database/repository.go` | App-facing settings repository |
 | Memory | `memory/` | Buffering, summaries, retrieval |
 | Voice | `voice/` and `handlers/voice.go` | Orchestration, audio, voice state events |
+| Voice engine (TTS) | `voice-engine/` | Rust, Pocket TTS on the CPU; `docs/voice-engine.md` |
 | Scheduling | `scheduler/` | Farting Friday, cleanup, reengage checks |
 | AI providers | `ai/` | GROQ, Ollama, context building |
 | Config | `config/` | Defaults, loading, validation |
@@ -59,7 +60,7 @@ DisgoroQ is a Go Discord bot with:
 
 - `main.go` is still large and centralizes a lot of wiring.
 - Some older tests are stale or blocked by driver/linker issues.
-- Voice behavior depends on external STT/TTS services being reachable.
+- Voice behavior depends on the STT sidecar and the voice engine (`voice-engine/`) being reachable.
 - Horoscope scraping remains brittle because it depends on a third-party site.
 
 ## Useful Commands

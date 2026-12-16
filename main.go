@@ -438,9 +438,8 @@ func main() {
 			Model:      cfg.Voice.STT.Model,
 			Language:   cfg.Voice.STT.Language,
 		})
-		ttsClient := voicepkg.NewTTSHTTPClient(voicepkg.TTSHTTPConfig{
+		ttsClient := voicepkg.NewEngineTTSClient(voicepkg.EngineTTSConfig{
 			Endpoint:     cfg.Voice.TTS.Endpoint,
-			Model:        cfg.Voice.TTS.Model,
 			DefaultVoice: cfg.Voice.TTS.DefaultVoice,
 			SampleRate:   cfg.Voice.TTS.SampleRate,
 			TimeoutMs:    cfg.Voice.TTS.TimeoutMs,

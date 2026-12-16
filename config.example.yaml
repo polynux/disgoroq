@@ -354,26 +354,21 @@ voice:
   voice_system_prompt: "Tu es en conversation vocale. Réponds de manière concise et naturelle, comme dans une vraie conversation. Évite les réponses trop longues."
 
   tts:
-    # TTS service endpoint (FastAPI server)
-    endpoint: "http://localhost:8880"
+    # Voice engine base URL (voice-engine/, see docs/voice-engine.md)
+    endpoint: "http://127.0.0.1:8890"
 
-    # TTS model to use (OpenAI-compatible alias, e.g., "qwen3-tts", "tts-1", "tts-1-hd")
-    # Use language-specific variants like "tts-1-fr" for French
-    model: "qwen3-tts"
-
-    # Request timeout in milliseconds
+    # Wait for the engine's response headers (ms); the audio then streams
     timeout_ms: 30000
 
-    # Default voice ID - MUST match a loaded custom voice for Base models
-    # For CustomVoice models, use built-in voices: "Vivian", "Ryan", "Sophia", etc.
-    # For Base models with voice cloning, use your custom voice name (e.g., "my-voice")
-    default_voice: "my-voice"
+    # Engine voice name (a <name>.safetensors in the engine's voices dir);
+    # empty uses the engine's --default-voice
+    default_voice: ""
 
-    # Output sample rate (24000 is recommended for Qwen3-TTS)
+    # Must match the engine (Pocket TTS speaks at 24000 Hz)
     sample_rate: 24000
 
-    # Static mode generates entire response before playing (recommended)
-    static_mode: true
+    # false streams the reply as it is generated; true waits for the whole reply
+    static_mode: false
 
     # Maximum text length per TTS request
     max_text_length: 500
@@ -390,16 +385,6 @@ voice:
 
     # Language code for transcription
     language: "fr"
-
-  vram:
-    # Minimum free VRAM (MB) required to load TTS model
-    min_free_mb: 1500
-
-    # Automatically unload TTS model when idle
-    auto_unload: true
-
-    # Seconds of inactivity before unloading TTS model
-    unload_timeout_seconds: 60
 
   audio:
     # Audio frame size (samples per frame, 20ms at 48kHz = 960)

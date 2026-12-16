@@ -7,20 +7,18 @@ type VoiceConfig struct {
 	Enabled               bool        `yaml:"enabled"`
 	TTS                   TTSConfig   `yaml:"tts"`
 	STT                   STTConfig   `yaml:"stt"`
-	VRAM                  VRAMConfig  `yaml:"vram"`
 	Audio                 AudioConfig `yaml:"audio"`
 	IdleTimeoutMs         int         `yaml:"idle_timeout_ms"`          // Idle timeout between AI speech and next voice processing (ms)
 	VoiceContextMaxLength int         `yaml:"voice_context_max_length"` // Maximum messages in voice conversation history
 	VoiceSystemPrompt     string      `yaml:"voice_system_prompt"`      // Separate system prompt for voice mode
 }
 
-// TTSConfig contains TTS service configuration.
+// TTSConfig configures the voice engine client (voice-engine/, see docs/voice-engine.md).
 type TTSConfig struct {
-	Endpoint       string `yaml:"endpoint"`
-	Model          string `yaml:"model"`
-	TimeoutMs      int    `yaml:"timeout_ms"`
-	DefaultVoice   string `yaml:"default_voice"`
-	SampleRate     int    `yaml:"sample_rate"`
+	Endpoint       string `yaml:"endpoint"`         // Voice engine base URL
+	TimeoutMs      int    `yaml:"timeout_ms"`       // Wait for the engine's response headers (ms)
+	DefaultVoice   string `yaml:"default_voice"`    // Engine voice name; empty uses the engine's --default-voice
+	SampleRate     int    `yaml:"sample_rate"`      // Must match the engine (24000 for Pocket TTS)
 	StaticMode     bool   `yaml:"static_mode"`      // Use static generation (generate entire response before playing)
 	MaxTextLength  int    `yaml:"max_text_length"`  // Maximum text length per TTS request
 	FallbackToText bool   `yaml:"fallback_to_text"` // Send text message if TTS fails
@@ -32,13 +30,6 @@ type STTConfig struct {
 	SocketPath string `yaml:"socket_path"`
 	Model      string `yaml:"model"`
 	Language   string `yaml:"language"`
-}
-
-// VRAMConfig contains GPU memory management configuration.
-type VRAMConfig struct {
-	MinFreeMB            int  `yaml:"min_free_mb"`
-	AutoUnload           bool `yaml:"auto_unload"`
-	UnloadTimeoutSeconds int  `yaml:"unload_timeout_seconds"`
 }
 
 // AudioConfig contains audio processing configuration.
@@ -61,12 +52,10 @@ func GetVoiceConfigDefaults() VoiceConfig {
 	return VoiceConfig{
 		Enabled: false,
 		TTS: TTSConfig{
-			Endpoint:       "http://localhost:8880",
-			Model:          "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+			Endpoint:       "http://127.0.0.1:8890",
 			TimeoutMs:      30000,
-			DefaultVoice:   "default",
 			SampleRate:     24000,
-			StaticMode:     true,
+			StaticMode:     false,
 			MaxTextLength:  500,
 			FallbackToText: true,
 		},
@@ -74,11 +63,6 @@ func GetVoiceConfigDefaults() VoiceConfig {
 			SocketPath: "/tmp/whisper.sock",
 			Model:      "tiny",
 			Language:   "fr",
-		},
-		VRAM: VRAMConfig{
-			MinFreeMB:            1500,
-			AutoUnload:           true,
-			UnloadTimeoutSeconds: 60,
 		},
 		Audio: AudioConfig{
 			FrameSize:  960,   // 20ms at 48kHz
@@ -102,11 +86,6 @@ func GetVoiceConfigDefaults() VoiceConfig {
 // TTSConfigWithDurations returns TTS config with timeout as duration.
 func (c TTSConfig) Timeout() time.Duration {
 	return time.Duration(c.TimeoutMs) * time.Millisecond
-}
-
-// VRAMConfigWithDurations returns VRAM config with timeout as duration.
-func (c VRAMConfig) UnloadTimeout() time.Duration {
-	return time.Duration(c.UnloadTimeoutSeconds) * time.Second
 }
 
 // AudioConfigDuration returns buffer duration.

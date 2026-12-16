@@ -378,12 +378,10 @@ func DefaultConfig() *Config {
 		Voice: VoiceConfig{
 			Enabled: false,
 			TTS: TTSConfig{
-				Endpoint:       "http://localhost:8880",
-				Model:          "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+				Endpoint:       "http://127.0.0.1:8890",
 				TimeoutMs:      30000,
-				DefaultVoice:   "default",
 				SampleRate:     24000,
-				StaticMode:     true,
+				StaticMode:     false,
 				MaxTextLength:  500,
 				FallbackToText: true,
 			},
@@ -391,11 +389,6 @@ func DefaultConfig() *Config {
 				SocketPath: "/tmp/whisper.sock",
 				Model:      "tiny",
 				Language:   "fr",
-			},
-			VRAM: VRAMConfig{
-				MinFreeMB:            1500,
-				AutoUnload:           true,
-				UnloadTimeoutSeconds: 60,
 			},
 			Audio: AudioConfig{
 				FrameSize:  960,

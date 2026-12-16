@@ -38,10 +38,6 @@ type Orchestrator struct {
 	sessions   map[string]*VoiceConversation // guildID -> conversation
 	sessionsMu sync.RWMutex
 
-	// VRAM management
-	lastTTSAudio time.Time
-	vramCheckMu  sync.Mutex
-
 	// Callbacks
 	onStateChange func(guildID string, oldState, newState AgentState)
 }
@@ -209,16 +205,6 @@ func (o *Orchestrator) JoinVoice(ctx context.Context, guildID, channelID, textCh
 	o.sessions[guildID] = conv
 	o.sessionsMu.Unlock()
 
-	// Preload TTS model in background
-	go func() {
-		bgCtx := context.Background()
-		if err := o.ensureTTSLoaded(bgCtx); err != nil {
-			logger.Warn("Failed to preload TTS model",
-				zap.String("guild_id", guildID),
-				zap.Error(err))
-		}
-	}()
-
 	logger.Info("Voice orchestrator joined channel",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
@@ -239,14 +225,6 @@ func (o *Orchestrator) LeaveVoice(guildID string) error {
 		delete(o.sessions, guildID)
 	}
 	o.sessionsMu.Unlock()
-
-	// Unload TTS model if auto-unload is enabled
-	if o.config.VRAM.AutoUnload {
-		go func() {
-			time.Sleep(time.Duration(o.config.VRAM.UnloadTimeoutSeconds) * time.Second)
-			o.maybeUnloadTTS()
-		}()
-	}
 
 	return o.manager.LeaveVoice(context.Background(), guildID)
 }
@@ -482,21 +460,6 @@ func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
 		}
 	}
 
-	// Ensure TTS model is loaded
-	logger.Info("Checking TTS model availability", zap.String("guild_id", guildID))
-	if err := o.ensureTTSLoaded(ctx); err != nil {
-		logger.Error("Failed to load TTS model",
-			zap.Error(err),
-			zap.String("guild_id", guildID))
-
-		// Fallback to text (already sent if AlwaysSendText, but send anyway if not)
-		if !o.config.TTS.AlwaysSendText {
-			_ = o.manager.SendTextFallback(context.Background(), guildID, text)
-		}
-		return fmt.Errorf("failed to load TTS model: %w", err)
-	}
-	logger.Info("TTS model ready", zap.String("guild_id", guildID))
-
 	// Check for context cancellation
 	select {
 	case <-ctx.Done():
@@ -513,7 +476,7 @@ func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
 }
 
 // speakStreaming generates audio with real-time streaming for lower latency.
-// First audio starts playing in ~400-800ms instead of waiting for complete generation.
+// Playback starts with the first chunk instead of waiting for the whole reply.
 func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsText string) error {
 	logger.Info("Using streaming TTS mode",
 		zap.String("guild_id", guildID),
@@ -553,7 +516,6 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 		return fmt.Errorf("audio playback failed: %w", err)
 	}
 
-	o.lastTTSAudio = time.Now()
 	return nil
 }
 
@@ -600,7 +562,6 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 		return fmt.Errorf("audio playback failed: %w", err)
 	}
 
-	o.lastTTSAudio = time.Now()
 	return nil
 }
 
@@ -835,66 +796,6 @@ func (o *Orchestrator) transitionState(guildID string, newState AgentState) {
 		}
 	}
 	o.sessionsMu.Unlock()
-}
-
-// ensureTTSLoaded ensures the TTS model is loaded.
-func (o *Orchestrator) ensureTTSLoaded(ctx context.Context) error {
-	if o.ttsClient.IsModelLoaded() {
-		return nil
-	}
-
-	// Check VRAM availability with a short timeout
-	if o.config.VRAM.AutoUnload {
-		vramCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		vram, err := o.ttsClient.GetVRAM(vramCtx)
-		if err != nil {
-			// Log warning but continue - VRAM check is not critical
-			logger.Warn("VRAM check failed, attempting load anyway",
-				zap.Error(err),
-				zap.String("guild_id", "global"))
-		} else if vram < int64(o.config.VRAM.MinFreeMB) {
-			logger.Warn("Low VRAM, skipping TTS load",
-				zap.Int64("free_mb", vram),
-				zap.Int("min_required_mb", o.config.VRAM.MinFreeMB))
-			return ErrInsufficientVRAM
-		}
-	}
-
-	// Load model with a fresh context
-	loadCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	return o.ttsClient.LoadModel(loadCtx)
-}
-
-// maybeUnloadTTS checks if TTS should be unloaded after inactivity.
-func (o *Orchestrator) maybeUnloadTTS() {
-	o.vramCheckMu.Lock()
-	defer o.vramCheckMu.Unlock()
-
-	// Check if any sessions are active
-	o.sessionsMu.RLock()
-	hasActiveSessions := len(o.sessions) > 0
-	o.sessionsMu.RUnlock()
-
-	if hasActiveSessions {
-		return
-	}
-
-	// Check if enough time has passed since last TTS use
-	timeout := time.Duration(o.config.VRAM.UnloadTimeoutSeconds) * time.Second
-	if time.Since(o.lastTTSAudio) < timeout {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := o.ttsClient.UnloadModel(ctx); err != nil {
-		logger.Warn("Failed to unload TTS model", zap.Error(err))
-	}
 }
 
 // getDefaultPrompt generates the default system prompt.

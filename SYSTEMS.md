@@ -58,7 +58,7 @@ Voice lets the bot join a Discord voice channel, listen for speech, transcribe i
 - The manager forwards decoded audio into the orchestrator.
 - The orchestrator sends speech audio to the STT service.
 - The orchestrator sends text prompts to the AI service.
-- The orchestrator sends reply text to the TTS service.
+- The orchestrator sends reply text to the voice engine, which streams PCM back.
 - The manager sends synthesized audio back to Discord.
 - Voice can also use the memory service to add conversational context before generating the reply.
 

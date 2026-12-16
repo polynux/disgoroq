@@ -5,7 +5,6 @@ package voice
 import (
 	"context"
 	"errors"
-	"io"
 	"time"
 )
 
@@ -52,7 +51,6 @@ var (
 	ErrStateTransition   = errors.New("invalid state transition")
 	ErrSTTUnavailable    = errors.New("speech-to-text service unavailable")
 	ErrTTSUnavailable    = errors.New("text-to-speech service unavailable")
-	ErrInsufficientVRAM  = errors.New("insufficient VRAM for TTS model")
 	ErrTranscriptionFail = errors.New("transcription failed")
 	ErrTTSError          = errors.New("TTS generation failed")
 	ErrAudioBufferEmpty  = errors.New("audio buffer is empty")
@@ -80,47 +78,27 @@ type STTClient interface {
 	Close() error
 }
 
-// StreamChunk represents a chunk of streaming audio from the TTS service.
+// StreamChunk is a chunk of streaming TTS audio: raw mono s16le PCM, or the error that ended
+// the stream.
 type StreamChunk struct {
-	// Data is the raw PCM audio bytes.
+	// Data is the raw PCM audio bytes, a whole number of samples.
 	Data []byte
 	// SampleRate is the sample rate of the audio.
 	SampleRate int
-	// Format is the audio format (pcm, wav, etc.).
-	Format string
 	// Err contains any error that occurred during streaming.
 	Err error
 }
 
 // TTSClient defines the interface for text-to-speech clients.
 type TTSClient interface {
-	// Stream generates audio from text and returns a stream of audio data.
-	Stream(ctx context.Context, req *TTSRequest) (io.ReadCloser, error)
-
-	// StreamStreaming generates audio with real-time streaming chunks.
-	// Returns a channel that yields audio chunks as they arrive from the server.
-	// This is significantly faster than waiting for complete generation because
-	// the first audio starts playing within ~400-800ms instead of waiting for
-	// the entire response to be generated.
+	// StreamStreaming generates audio and yields PCM chunks as they are generated, so that
+	// playback starts before the whole reply is synthesized.
 	StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error)
 
-	// Generate generates complete audio for text and returns it as a byte slice.
-	// This is the recommended method for static (non-streaming) TTS.
+	// Generate returns the whole reply as raw mono PCM at the configured sample rate.
 	Generate(ctx context.Context, req *TTSRequest) ([]byte, error)
 
-	// LoadModel loads the TTS model into VRAM.
-	LoadModel(ctx context.Context) error
-
-	// UnloadModel unloads the TTS model from VRAM.
-	UnloadModel(ctx context.Context) error
-
-	// GetVRAM returns the available VRAM in MB.
-	GetVRAM(ctx context.Context) (int64, error)
-
-	// IsModelLoaded returns whether the TTS model is currently loaded.
-	IsModelLoaded() bool
-
-	// Close closes the connection to the TTS service.
+	// Close releases the client's connections.
 	Close() error
 }
 
@@ -129,41 +107,8 @@ type TTSRequest struct {
 	// Text is the text to synthesize.
 	Text string `json:"text"`
 
-	// VoiceID is an optional voice identifier for voice selection.
+	// VoiceID names one of the engine's voices; empty means the configured default.
 	VoiceID string `json:"voice_id,omitempty"`
-
-	// SpeakerRef is an optional path to a reference audio file for voice cloning.
-	SpeakerRef string `json:"speaker_ref,omitempty"`
-
-	// SpeakerText is the transcript of the reference audio (for voice cloning).
-	SpeakerText string `json:"speaker_text,omitempty"`
-}
-
-// TTSResponse represents metadata about a TTS response.
-type TTSResponse struct {
-	// Duration is the duration of the generated audio in seconds.
-	Duration float64 `json:"duration"`
-
-	// SampleRate is the sample rate of the generated audio.
-	SampleRate int `json:"sample_rate"`
-
-	// VRAMUsed is the VRAM used by the model in MB.
-	VRAMUsed int64 `json:"vram_used"`
-}
-
-// VRAMStatus represents the current GPU memory status.
-type VRAMStatus struct {
-	// TotalMB is the total VRAM in megabytes.
-	TotalMB int64 `json:"total_mb"`
-
-	// UsedMB is the used VRAM in megabytes.
-	UsedMB int64 `json:"used_mb"`
-
-	// FreeMB is the free VRAM in megabytes.
-	FreeMB int64 `json:"free_mb"`
-
-	// ModelLoaded indicates if the TTS model is loaded.
-	ModelLoaded bool `json:"model_loaded"`
 }
 
 // VoiceSession represents an active voice session in a guild.
@@ -283,21 +228,4 @@ type StateTransition struct {
 
 	// Reason is an optional reason for the transition.
 	Reason string
-}
-
-// VoiceConfig contains the voice configuration from the main config.
-type VoiceConfig struct {
-	Enabled         bool
-	TTSEndpoint     string
-	TTSModel        string
-	TTSTimeout      int
-	STTSocket       string
-	STTModel        string
-	STTLanguage     string
-	MinVRAM         int
-	AutoUnload      bool
-	AudioFrameSize  int
-	AudioSampleRate int
-	AudioChannels   int
-	AudioBufferMs   int
 }
