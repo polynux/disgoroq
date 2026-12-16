@@ -603,11 +603,15 @@ func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStre
 	totalFrames := 0
 	preBufferCount := 0
 
+	// A stream that fails mid-reply still plays what came, then reports the error so that the
+	// caller can fall back to text.
+	var streamErr error
 	for chunk := range audioStream {
 		if chunk.Err != nil {
 			logger.Error("Stream error",
 				zap.String("guild_id", guildID),
 				zap.Error(chunk.Err))
+			streamErr = chunk.Err
 			break
 		}
 
@@ -708,6 +712,9 @@ func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStre
 
 	// Return to listening state
 	m.SetState(guildID, StateListening)
+	if streamErr != nil {
+		return fmt.Errorf("audio stream failed: %w", streamErr)
+	}
 	return nil
 }
 

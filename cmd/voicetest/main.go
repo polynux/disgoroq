@@ -38,8 +38,11 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
-// testUserID is the speaker of the test page in the history.
-const testUserID = "voicetest"
+// testUserID and testUserName are the speaker of the test page in the history and the prompt.
+const (
+	testUserID   = "voicetest"
+	testUserName = "testeur"
+)
 
 // maxTextLength caps a typed message, as Discord caps a transcript in practice.
 const maxTextLength = 1000
@@ -168,6 +171,7 @@ func (s *server) handleReply(w http.ResponseWriter, r *http.Request) {
 		Instructions: s.prompt,
 		History:      s.history.GetHistory(),
 		UserID:       testUserID,
+		UserName:     testUserName,
 		Text:         text,
 		Temperature:  s.temperature,
 	}.ChatRequest())
@@ -176,7 +180,7 @@ func (s *server) handleReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply := utils.NormalizeBotText(response.Content)
-	s.history.AddMessage(testUserID, "testeur", text, false)
+	s.history.AddMessage(testUserID, testUserName, text, false)
 	s.history.AddMessage("bot", "Bot", reply, true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reply": reply,

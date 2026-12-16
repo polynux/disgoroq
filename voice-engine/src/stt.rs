@@ -71,18 +71,25 @@ impl Stt {
 pub struct Utterance {
     samples: Vec<f32>,
     transcribed: usize,
+    /// The first byte of a sample that the next message completes.
+    odd: Option<u8>,
 }
 
 impl Utterance {
-    /// Appends s16le PCM at `SAMPLE_RATE`. A trailing odd byte is dropped: clients send whole
-    /// samples.
+    /// Appends s16le PCM at `SAMPLE_RATE`. A message may end in the middle of a sample: its last
+    /// byte waits for the next message.
     pub fn push_pcm(&mut self, bytes: &[u8]) {
-        let (pairs, _) = bytes.as_chunks::<2>();
-        self.samples.extend(
-            pairs
-                .iter()
-                .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0),
-        );
+        let mut bytes = bytes;
+        if let (Some(low), Some((&high, rest))) = (self.odd, bytes.split_first()) {
+            self.samples.push(sample([low, high]));
+            self.odd = None;
+            bytes = rest;
+        }
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        self.samples.extend(pairs.iter().map(|&b| sample(b)));
+        if let Some(&byte) = rest.first() {
+            self.odd = Some(byte);
+        }
     }
 
     pub fn duration(&self) -> Duration {
@@ -108,8 +115,13 @@ impl Utterance {
     /// The whole utterance, leaving an empty one for the next.
     pub fn take(&mut self) -> Vec<f32> {
         self.transcribed = 0;
+        self.odd = None;
         std::mem::take(&mut self.samples)
     }
+}
+
+fn sample(bytes: [u8; 2]) -> f32 {
+    i16::from_le_bytes(bytes) as f32 / 32768.0
 }
 
 /// A transcription and the time it took.
@@ -142,8 +154,21 @@ mod tests {
     #[test]
     fn pcm_is_scaled_to_unit_range() {
         let mut utterance = Utterance::default();
-        utterance.push_pcm(&[0x00, 0x80, 0xff, 0x7f, 0x00]);
-        let samples = utterance.take();
-        assert_eq!(samples, vec![-1.0, 32767.0 / 32768.0]);
+        utterance.push_pcm(&[0x00, 0x80, 0xff, 0x7f]);
+        assert_eq!(utterance.take(), vec![-1.0, 32767.0 / 32768.0]);
+    }
+
+    #[test]
+    fn a_sample_split_across_messages_is_kept() {
+        let mut utterance = Utterance::default();
+        utterance.push_pcm(&[0x00, 0x80, 0xff]);
+        utterance.push_pcm(&[0x7f, 0x00]);
+        utterance.push_pcm(&[0x40]);
+        assert_eq!(utterance.take(), vec![-1.0, 32767.0 / 32768.0, 0.5]);
+        // A byte left over from one utterance does not leak into the next.
+        utterance.push_pcm(&[0x01]);
+        utterance.take();
+        utterance.push_pcm(&[0x00, 0x40]);
+        assert_eq!(utterance.take(), vec![0.5]);
     }
 }

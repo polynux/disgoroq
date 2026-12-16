@@ -20,32 +20,30 @@ type VoiceTurn struct {
 	MemoryContext string
 	// History holds the earlier turns, oldest first, without the new message.
 	History []VoiceMessage
-	// UserID and Text are the new message.
-	UserID string
-	Text   string
+	// UserID, UserName and Text are the new message.
+	UserID   string
+	UserName string
+	Text     string
 	// Temperature is the guild's sampling temperature.
 	Temperature float32
 }
 
-// ChatRequest builds the request: the history, then the new message once.
+// ChatRequest builds the request: the history, then the new message once. Each message carries
+// its speaker's name and its own text: completion mode (Luciole) builds its chat-log prompt from
+// AuthorNick and Text alone, and drops a message without a name.
 func (t VoiceTurn) ChatRequest() *ai.ChatRequest {
+	message := func(role, userID, name, text string) ai.Message {
+		return ai.Message{Role: role, Content: text, Text: text, AuthorID: userID, AuthorNick: name}
+	}
 	messages := make([]ai.Message, 0, len(t.History)+1)
 	for _, msg := range t.History {
-		role := "user"
+		role := ai.RoleUser
 		if msg.IsBot {
-			role = "assistant"
+			role = ai.RoleAssistant
 		}
-		messages = append(messages, ai.Message{
-			Role:     role,
-			Content:  msg.Content,
-			AuthorID: msg.UserID,
-		})
+		messages = append(messages, message(role, msg.UserID, msg.Username, msg.Content))
 	}
-	messages = append(messages, ai.Message{
-		Role:     "user",
-		Content:  t.Text,
-		AuthorID: t.UserID,
-	})
+	messages = append(messages, message(ai.RoleUser, t.UserID, t.UserName, t.Text))
 	return &ai.ChatRequest{
 		SystemPrompt: t.Instructions + t.MemoryContext,
 		Messages:     messages,

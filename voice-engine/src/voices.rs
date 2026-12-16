@@ -141,10 +141,10 @@ fn scan(dir: &Path) -> Result<BTreeMap<String, (PathBuf, Stamp)>> {
 
 impl<T> VoiceDir<T> {
     /// Loads every voice of `dir`; at start, a voice that does not load is an error, and the
-    /// default one must be there.
+    /// default one must be there. Without a default, the first voice by name is the default.
     pub fn open(
         dir: &Path,
-        default: &str,
+        default: Option<&str>,
         mut load: impl FnMut(&Path) -> Result<T>,
     ) -> Result<Self> {
         let mut loaded = BTreeMap::new();
@@ -154,9 +154,19 @@ impl<T> VoiceDir<T> {
             log::info!("Loaded voice {name}");
             loaded.insert(name, (stamp, Arc::new(voice)));
         }
+        let default = match default {
+            Some(name) => name.to_string(),
+            None => {
+                let first = loaded.keys().next().cloned().unwrap_or_default();
+                log::info!(
+                    "Default voice: {first} (the first by name; set --default-voice to choose)"
+                );
+                first
+            }
+        };
         let this = Self {
             dir: dir.to_path_buf(),
-            default: default.to_string(),
+            default,
             loaded,
             failed: BTreeMap::new(),
             default_missing: false,
@@ -279,7 +289,7 @@ mod tests {
         }
 
         fn open(&self, default: &str) -> Result<VoiceDir<String>> {
-            VoiceDir::open(self.dir.path(), default, load)
+            VoiceDir::open(self.dir.path(), Some(default), load)
         }
     }
 
@@ -310,6 +320,12 @@ mod tests {
         let voices = dir.open("me").unwrap();
         assert_eq!(voices.voices().unwrap().names(), vec!["me", "other"]);
         assert!(dir.open("nobody").is_err());
+        let auto = VoiceDir::open(dir.dir.path(), None, load).unwrap();
+        assert_eq!(
+            auto.voices().unwrap().default_name(),
+            "me",
+            "the first voice by name"
+        );
         dir.write("bad", "broken", OLD);
         assert!(
             dir.open("me").is_err(),

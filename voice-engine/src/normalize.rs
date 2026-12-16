@@ -107,10 +107,9 @@ fn unit(sign: &str, plural: bool) -> &'static str {
 /// Does the unit take the plural? French writes "zéro euro", "un euro" and "1,5 euro", and
 /// the plural from two on, so only the integer part counts.
 fn is_plural(integer: &str) -> bool {
-    integer
-        .trim_start_matches('0')
-        .parse::<u128>()
-        .map_or(true, |n| n >= 2)
+    let digits = integer.trim_start_matches('0');
+    // "" is zero; a number too long for u128 is many.
+    !digits.is_empty() && digits.parse::<u128>().map_or(true, |n| n >= 2)
 }
 
 fn time(caps: &Captures) -> String {
@@ -165,14 +164,15 @@ pub fn normalize(text: &str) -> String {
     let text = ORDINAL.replace_all(&text, |caps: &Captures| {
         format!(" {} ", ordinal(&caps[1], &caps[2]))
     });
-    let text =
-        CURRENCY_FIRST.replace_all(&text, |caps: &Captures| format!("{}{}", &caps[2], &caps[1]));
+    // Thousands are joined first, so that "$1 000" moves its whole amount before the sign.
     let text = GROUPED.replace_all(&text, |caps: &Captures| {
         caps[0]
             .chars()
             .filter(char::is_ascii_digit)
             .collect::<String>()
     });
+    let text =
+        CURRENCY_FIRST.replace_all(&text, |caps: &Captures| format!("{}{}", &caps[2], &caps[1]));
     let text = NUMBER.replace_all(&text, number);
     let text = text
         .replace('&', " et ")
@@ -233,6 +233,10 @@ mod tests {
                 "zéro six un deux trois quatre cinq six sept huit neuf zéro un deux trois quatre cinq six sept",
             ),
             ("toi & moi", "toi et moi"),
+            ("0 €", "zéro euro"),
+            ("1,5 €", "un virgule cinq euro"),
+            ("$1 000", "mille dollars"),
+            ("€ 20 000", "vingt mille euros"),
             (
                 "06 12 34 56 78",
                 "zéro six douze trente-quatre cinquante-six soixante-dix-huit",

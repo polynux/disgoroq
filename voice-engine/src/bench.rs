@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-/// Short replies as the bot gives them, with digits on purpose: the model reads raw text.
+/// Short replies as the bot gives them, with digits on purpose: they go through the same French
+/// normalization as the API's text.
 pub const SENTENCES: &[&str] = &[
     "Salut tout le monde !",
     "Bon, j'ai lu vos histoires de croque-monsieur, et franchement, je ne suis pas convaincu.",

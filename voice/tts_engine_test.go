@@ -90,6 +90,28 @@ func TestEngineClientRefusesHalfASample(t *testing.T) {
 	_, err := newTestEngineClient(server.URL, "").
 		Generate(context.Background(), &TTSRequest{Text: "salut"})
 	assert.ErrorContains(t, err, "not whole 16-bit samples")
+
+	chunks, err := newTestEngineClient(server.URL, "").
+		StreamStreaming(context.Background(), &TTSRequest{Text: "salut"})
+	require.NoError(t, err)
+	var last StreamChunk
+	for chunk := range chunks {
+		last = chunk
+	}
+	assert.ErrorContains(t, last.Err, "middle of a sample")
+}
+
+func TestEngineClientAcceptsATrailingSlash(t *testing.T) {
+	server := fakeEngine(t, "24000", [][]byte{{1, 2}}, nil)
+	audio, err := newTestEngineClient(server.URL+"/", "").
+		Generate(context.Background(), &TTSRequest{Text: "salut"})
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1, 2}, audio)
+}
+
+func TestTruncateTextKeepsWholeCharacters(t *testing.T) {
+	assert.Equal(t, "été...", truncateText("étéétéété", 3))
+	assert.Equal(t, "court", truncateText("court", 10))
 }
 
 func TestEngineClientRefusesAnotherSampleRate(t *testing.T) {

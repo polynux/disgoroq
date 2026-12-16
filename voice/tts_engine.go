@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -53,7 +54,7 @@ func NewEngineTTSClient(cfg EngineTTSConfig) *EngineTTSClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
 	return &EngineTTSClient{
-		endpoint:     cfg.Endpoint,
+		endpoint:     strings.TrimRight(cfg.Endpoint, "/"),
 		defaultVoice: cfg.DefaultVoice,
 		sampleRate:   cfg.SampleRate,
 		httpClient:   &http.Client{Transport: transport},
@@ -132,6 +133,9 @@ func (c *EngineTTSClient) StreamStreaming(ctx context.Context, req *TTSRequest) 
 				}
 			}
 			if errors.Is(err, io.EOF) {
+				if len(odd) > 0 {
+					send(StreamChunk{Err: errors.New("voice engine stream ended in the middle of a sample")})
+				}
 				return
 			}
 			if err != nil && ctx.Err() != nil {
@@ -170,9 +174,11 @@ func (c *EngineTTSClient) Close() error {
 	return nil
 }
 
+// truncateText shortens text for a log line, on a character boundary.
 func truncateText(text string, maxLen int) string {
-	if len(text) <= maxLen {
+	runes := []rune(text)
+	if len(runes) <= maxLen {
 		return text
 	}
-	return text[:maxLen] + "..."
+	return string(runes[:maxLen]) + "..."
 }

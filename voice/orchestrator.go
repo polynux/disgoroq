@@ -328,6 +328,7 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 		MemoryContext: memoryContext,
 		History:       history,
 		UserID:        userID,
+		UserName:      username,
 		Text:          text,
 		Temperature:   temperature,
 	}.ChatRequest())

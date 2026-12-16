@@ -363,7 +363,8 @@ async fn tts(
         return bad_request(format!("text is longer than {MAX_TEXT_CHARS} characters"));
     }
     let voices = engine.voices();
-    let Some(voice) = voices.get(request.voice.as_deref()) else {
+    // An empty voice name asks for the default voice, as no name does.
+    let Some(voice) = voices.get(request.voice.as_deref().filter(|v| !v.is_empty())) else {
         return bad_request(format!(
             "unknown voice {:?}, available: {:?}",
             request.voice.unwrap_or_default(),
@@ -683,7 +684,7 @@ mod tests {
             estelle
                 .export(&voices_dir.join("first.safetensors"))
                 .unwrap();
-            let voice_dir = VoiceDir::open(&voices_dir, "first", |path| {
+            let voice_dir = VoiceDir::open(&voices_dir, Some("first"), |path| {
                 load_voice(&model, path, TARGET)
             })
             .unwrap();

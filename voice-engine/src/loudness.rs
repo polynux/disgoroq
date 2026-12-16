@@ -13,8 +13,9 @@ pub const CEILING: f32 = 0.891;
 const RELEASE_SECONDS: f32 = 0.08;
 
 /// Speech level in dB: the mean power of 100 ms blocks, without the blocks 20 dB under the mean
-/// (pauses), as the relative gate of ITU-R BS.1770 does but without its K-weighting. On the
-/// engine's voices it reads within 1 dB of LUFS.
+/// (pauses). It is a simplified BS.1770 loudness: no K-weighting, and a -20 dB relative gate
+/// instead of its -10 LU one, which read closer to ffmpeg's LUFS on eight clips of the engine's
+/// voices (-0.6 to +1.2 dB, against +0.9 to +1.9 dB with -10).
 pub fn speech_level_db(samples: &[f32], sample_rate: usize) -> Option<f32> {
     let block = sample_rate / 10;
     let powers: Vec<f64> = samples

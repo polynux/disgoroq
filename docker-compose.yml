@@ -12,8 +12,9 @@ services:
     ports:
       - "127.0.0.1:8890:8890"
     environment:
-      # A <name>.safetensors file in voice-engine/voices/ (readable by uid 10001)
-      - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-me-french}
+      # A <name> of voice-engine/voices/<name>.safetensors (readable by uid 10001); empty takes
+      # the first voice by name
+      - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-}
       # Speech to text: `make stt-model` exports it to voice-engine/stt-models/
       - VOICE_ENGINE_STT_DIR=/stt/linagora-ctc
     volumes:

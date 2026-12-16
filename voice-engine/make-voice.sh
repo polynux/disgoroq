@@ -81,5 +81,4 @@ fi
 
 # The engine container runs as uid 10001 and reads the voices mounted read-only.
 chmod 644 "$voices/$name.safetensors"
-echo "voice written: $voices/$name.safetensors"
-echo "restart the engine to load it: docker compose --profile voice restart voice-engine"
+echo "voice written: $voices/$name.safetensors (a running engine picks it up within a few seconds)"

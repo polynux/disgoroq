@@ -90,9 +90,9 @@ struct ServeArgs {
     /// How often the voices directory is looked at, in milliseconds; 0 turns it off.
     #[arg(long, env = "VOICE_ENGINE_VOICES_POLL_MS", default_value_t = 2000)]
     voices_poll_ms: u64,
-    /// Voice used when a request names none.
+    /// Voice used when a request names none; the first voice by name when not set (or empty).
     #[arg(long, env = "VOICE_ENGINE_DEFAULT_VOICE")]
-    default_voice: String,
+    default_voice: Option<String>,
     #[arg(long, env = "VOICE_ENGINE_HOST", default_value = "127.0.0.1")]
     host: String,
     #[arg(long, env = "VOICE_ENGINE_PORT", default_value_t = 8890)]
@@ -137,7 +137,11 @@ fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
 
 fn serve(args: ServeArgs) -> Result<()> {
     let model = load_model(&args.model)?;
-    let voice_dir = voices::VoiceDir::open(&args.voices_dir, &args.default_voice, |path| {
+    let default_voice = args
+        .default_voice
+        .as_deref()
+        .filter(|name| !name.is_empty());
+    let voice_dir = voices::VoiceDir::open(&args.voices_dir, default_voice, |path| {
         api::load_voice(&model, path, args.loudness)
     })?;
     let voices = voice_dir.voices()?;

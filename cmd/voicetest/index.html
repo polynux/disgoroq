@@ -160,7 +160,11 @@ async function turn(text) {
     setText(pending, reply || '(réponse vide)');
     const keep = [`IA ${ai_ms} ms`];
     meta(pending, keep);
-    if (reply) { status('Le bot parle…'); await speak(reply, pending, keep); }
+    if (reply) {
+      status('Le bot parle…');
+      try { await speak(reply, pending, keep); }
+      catch (err) { add('error', 'Voix : ' + err.message); } // the reply stays readable
+    }
   } catch (err) {
     pending.remove();
     add('error', 'Erreur : ' + err.message);
