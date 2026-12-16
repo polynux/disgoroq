@@ -96,25 +96,50 @@ read every generated sentence back correctly.
 
 ## Milestone 1 tasks (2026-12-16)
 
-Done when every box is ticked; the last two need the owner.
+Done when every box is ticked; the last one needs the owner.
 
-- [ ] `voice-engine/` Rust crate (edition 2024, CPU only). The Pocket TTS model
-      code is vendored from `kyutai-labs/pocket-tts` `rust/` at v4.0.1 (MIT, credited
-      in the files), with the same pinned `ptts` fork and `xn` version.
-- [ ] Voices: `--voices-dir` holds `<name>.safetensors` files from `export-voice`,
-      all loaded at start; `--default-voice` names one. `voices/` is git-ignored.
-- [ ] HTTP API on localhost, one generation at a time:
-      - `GET /health` returns `{"sample_rate": 24000, "voices": [...]}`.
+- [x] `voice-engine/` Rust crate (edition 2024, CPU only). The Pocket TTS model
+      code is vendored from `kyutai-labs/pocket-tts` `rust/` at v4.0.1 (MIT); see
+      `voice-engine/VENDORED.md`.
+- [x] Voices: `--voices-dir` holds `<name>.safetensors` files from `export-voice`
+      (also a `voice-engine` command), all loaded at start; `--default-voice` names
+      one. `voices/` is git-ignored.
+- [x] HTTP API on localhost, one generation at a time:
+      - `GET /health` returns `{"sample_rate", "voices", "default_voice"}`.
       - `POST /v1/tts` with `{"text", "voice"}` streams raw PCM (s16le, mono,
-        24 kHz) as it is generated; 400 on empty text or an unknown voice; a client
-        that disconnects stops the generation.
-- [ ] `voice-engine bench`: time to first audio and real-time factor for a fixed
-      set of French sentences, so msi numbers can be compared run to run.
-- [ ] Go: an engine client behind `TTSClient`. The interface shrinks to what
-      the orchestrator uses with a CPU engine (streaming, whole-reply, close); the
-      Qwen client, load/unload/VRAM logic, `vram:` config and `tts-service/` are
-      deleted in the same change.
-- [ ] Tests: Go client against an `httptest` server; Rust API tests against a real
-      model, skipped when the weights are not cached.
-- [ ] Measure time to first audio and real-time factor on msi; record them here.
+        24 kHz, rate also in `X-Sample-Rate`) as it is generated; 400 with
+        `{"error"}` on empty or over-long text or an unknown voice; a client that
+        disconnects stops the generation.
+- [x] French normalization before synthesis (added): numbers, times, ordinals and
+      symbols in words. A digit made the model loop ("3 pizzas" became "pizza"
+      repeated). Golden and property tests in `voice-engine/src/normalize.rs`.
+- [x] `voice-engine bench`: time to first audio and real-time factor for a fixed
+      set of French sentences.
+- [x] Go: `EngineTTSClient` behind `TTSClient`, which shrinks to streaming,
+      whole-reply and close; the Qwen client, load/unload/VRAM logic, `vram:` and
+      `tts.model` config and `tts-service/` are deleted. Streaming is the default.
+- [x] Tests: Go client against an `httptest` server (`voice/tts_engine_test.go`) and
+      against a running engine (`VOICE_ENGINE_URL=... go test -run Live ./voice/`);
+      Rust API tests against the real model (`VOICE_ENGINE_MODEL_TESTS=1 cargo test
+      --release`).
+- [x] Measure on msi (below).
 - [ ] Owner: deploy on msi (service unit), then a voice session on a test guild.
+
+### Milestone 1 measurements (2026-12-16)
+
+`voice-engine bench --voice <owner voice> --runs 3`, 4 sentences, medians of 12:
+
+| Machine | First audio | Real-time factor |
+|---|---|---|
+| msi (i7-8750H, built on msi) | 69 ms | 4.69x |
+| dev PC | 68 ms | 5.95x |
+
+The Go client against the engine on the dev PC: first audio after 64 ms, 3.2 s
+of speech in 0.59 s.
+
+### Building on msi
+
+A binary built on the dev PC (Arch) needs glibc 2.43 and does not run on msi:
+build on msi. The SentencePiece tokenizer needs CMake, which msi lacks; a CMake
+from pip in a virtualenv is enough (`pip install cmake`). The build takes about
+4 minutes with `-j 6`.
