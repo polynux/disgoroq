@@ -1,0 +1,174 @@
+//! disgoroq's voice engine: Kyutai Pocket TTS on the CPU, served over HTTP to the Go bot.
+//! See docs/voice-engine.md for the architecture and VENDORED.md for the vendored model code.
+
+mod api;
+mod bench;
+mod normalize;
+mod pcm;
+mod voices;
+
+// Vendored from kyutai-labs/pocket-tts rust/ (MIT); parts the engine does not call stay as they
+// are, so that the files can be refreshed from upstream as a whole.
+#[allow(dead_code)]
+mod audio;
+#[allow(dead_code)]
+mod config;
+#[allow(dead_code)]
+mod defaults;
+#[allow(dead_code)]
+mod download;
+#[allow(dead_code)]
+mod logging;
+#[allow(dead_code)]
+mod model;
+#[allow(dead_code)]
+mod rng;
+#[allow(dead_code)]
+mod text;
+#[allow(dead_code)]
+mod tokenizer;
+#[allow(dead_code)]
+mod weights;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use config::Config;
+use model::{LoadOptions, TtsModel};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+/// f32 weights on the CPU: int8 was not measured to help on msi.
+pub type Backend = xn::Unquantized<f32, xn::CpuDevice>;
+
+/// Threads for the tensor operations unless `RAYON_NUM_THREADS` says otherwise; upstream found
+/// four fastest, ahead of two and eight.
+const DEFAULT_NUM_THREADS: usize = 4;
+
+#[derive(Parser)]
+#[command(
+    name = "voice-engine",
+    version,
+    about = "disgoroq's voice engine (Pocket TTS)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the HTTP API to the bot.
+    Serve(ServeArgs),
+    /// Time to first audio and real-time factor on fixed French sentences.
+    Bench(BenchArgs),
+    /// Clone a voice from an audio clip into a .safetensors voice file (needs the gated
+    /// kyutai/pocket-tts weights and the speaker's consent).
+    ExportVoice(ExportVoiceArgs),
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// Pocket TTS language model, one of the vendored configs.
+    #[arg(long, env = "VOICE_ENGINE_LANGUAGE", default_value = "french")]
+    language: String,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    model: ModelArgs,
+    /// Directory of <name>.safetensors voice files, all loaded at start.
+    #[arg(long, env = "VOICE_ENGINE_VOICES_DIR")]
+    voices_dir: PathBuf,
+    /// Voice used when a request names none.
+    #[arg(long, env = "VOICE_ENGINE_DEFAULT_VOICE")]
+    default_voice: String,
+    #[arg(long, env = "VOICE_ENGINE_HOST", default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, env = "VOICE_ENGINE_PORT", default_value_t = 8890)]
+    port: u16,
+}
+
+#[derive(Args)]
+struct BenchArgs {
+    #[command(flatten)]
+    model: ModelArgs,
+    /// A .safetensors voice file, or a Pocket TTS catalog voice.
+    #[arg(long, default_value = "estelle")]
+    voice: String,
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+    /// Write the first run's audio there, to listen to it.
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ExportVoiceArgs {
+    #[command(flatten)]
+    model: ModelArgs,
+    /// Audio clip of the voice (10 to 30 seconds of clean speech).
+    audio_path: String,
+    /// The .safetensors file to write.
+    export_path: PathBuf,
+}
+
+fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
+    let (config, origin) = Config::load(Some(&args.language), None)?;
+    TtsModel::load(config, origin, &LoadOptions::default())
+}
+
+fn serve(args: ServeArgs) -> Result<()> {
+    let model = load_model(&args.model)?;
+    let voices = voices::Voices::load_dir(&model, &args.voices_dir, &args.default_voice)?;
+    let engine = Arc::new(api::Engine::new(model, voices));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
+        log::info!("Serving on http://{}", listener.local_addr()?);
+        axum::serve(listener, api::router(engine))
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
+        Ok(())
+    })
+}
+
+fn bench(args: BenchArgs) -> Result<()> {
+    let model = load_model(&args.model)?;
+    let voice = model.get_state_for_audio_prompt(&args.voice, false)?;
+    bench::run(&model, &voice, args.runs.max(1), args.out_dir.as_deref())
+}
+
+fn export_voice(args: ExportVoiceArgs) -> Result<()> {
+    let model = load_model(&args.model)?;
+    let voice = model.get_state_for_audio_prompt(&args.audio_path, true)?;
+    voice.export(&args.export_path)?;
+    log::info!("Voice written to {}", args.export_path.display());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    logging::init(matches!(cli.command, Command::Bench(_)));
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        xn::set_num_threads(DEFAULT_NUM_THREADS.min(cpus));
+    }
+    let result = match cli.command {
+        Command::Serve(args) => serve(args),
+        Command::Bench(args) => bench(args),
+        Command::ExportVoice(args) => export_voice(args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,47 @@
+[package]
+name = "voice-engine"
+version = "0.1.0"
+edition = "2024"
+description = "disgoroq's voice engine: Pocket TTS (French) on the CPU, served over HTTP to the Go bot"
+publish = false
+
+[[bin]]
+name = "voice-engine"
+path = "src/main.rs"
+
+[dependencies]
+# Same pins as kyutai-labs/pocket-tts rust/ v4.0.1, whose model code is vendored in src/
+# (see VENDORED.md): the ptts fork adds what pocket-tts models need, and xn must be the
+# version ptts uses since its tensors cross the boundary.
+ptts = { git = "https://github.com/gabrieldemarmiesse/xn-ptts", rev = "7efa26973f81bba42cf2ace8da2c1eb9b605d54d", default-features = false, features = ["hf", "audio"] }
+xn = "0.2.11"
+
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+clap = { version = "4", features = ["derive", "env"] }
+half = "2"
+hf-hub = { version = "1.0", features = ["blocking"] }
+log = "0.4"
+num2words = "1.2"
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+rand_distr = "0.5"
+regex = "1"
+reqwest = { version = "0.13", features = ["blocking"] }
+safetensors = "0.7"
+sentencepiece = { version = "0.14", features = ["static"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+symphonia = { version = "0.5.3", features = ["all"] }
+tempfile = "3"
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
