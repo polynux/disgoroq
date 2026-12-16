@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test vocal</title>
+<style>
+  :root {
+    --bg: #15161a; --panel: #1d1f25; --line: #2c2f38; --text: #e8e6e1; --muted: #9a978f;
+    --accent: #e0a458; --bot: #23262e; --user: #2f2a22; --error: #e07a6a;
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; justify-content: center; }
+  main { width: min(720px, 100%); padding: 24px 16px; display: flex; flex-direction: column; gap: 16px; min-height: 100vh; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  h1 { font-size: 1.15rem; margin: 0; letter-spacing: .02em; }
+  h1 span { color: var(--accent); }
+  .ghost { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; font-size: .85rem; }
+  .ghost:hover { color: var(--text); border-color: var(--muted); }
+  #log { flex: 1; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+  .empty { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+  .msg { max-width: 85%; padding: 10px 12px; border-radius: 10px; line-height: 1.45; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.bot { align-self: flex-start; background: var(--bot); border: 1px solid var(--line); }
+  .msg.error { align-self: stretch; color: var(--error); border: 1px solid var(--error); background: none; max-width: none; }
+  .meta { margin-top: 6px; font-size: .78rem; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .meta button { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; }
+  form { display: flex; gap: 8px; align-items: flex-end; border-top: 1px solid var(--line); padding-top: 14px; }
+  textarea { flex: 1; resize: none; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font: inherit; min-height: 44px; max-height: 140px; }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .primary { background: var(--accent); color: #1a1408; border: none; border-radius: 8px; padding: 0 16px; height: 44px; font: inherit; font-weight: 600; cursor: pointer; }
+  .primary:disabled { opacity: .5; cursor: default; }
+  .mic { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: not-allowed; font-size: 1.1rem; }
+  .hint { font-size: .78rem; color: var(--muted); margin: -6px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Test vocal <span>· Luciole + Pocket TTS</span></h1>
+    <button class="ghost" id="reset" type="button">Nouvelle conversation</button>
+  </header>
+
+  <section id="log" aria-live="polite">
+    <p class="empty">Écris un message : le bot répond avec le même modèle et le même prompt vocal que sur Discord, puis lit sa réponse avec le moteur vocal. Rien n'est envoyé sur Discord.</p>
+  </section>
+
+  <form id="form">
+    <button class="mic" type="button" disabled title="Micro : en attente du modèle de transcription" aria-label="Micro (bientôt)">🎙</button>
+    <textarea id="text" rows="1" placeholder="Ton message…" aria-label="Message" autofocus></textarea>
+    <button class="primary" id="send" type="submit">Envoyer</button>
+  </form>
+  <p class="hint">Entrée pour envoyer, Maj+Entrée pour aller à la ligne.</p>
+</main>
+
+<script>
+const log = document.getElementById('log');
+const form = document.getElementById('form');
+const input = document.getElementById('text');
+const send = document.getElementById('send');
+let audioCtx = null;
+
+function add(kind, text) {
+  log.querySelector('.empty')?.remove();
+  const el = document.createElement('div');
+  el.className = 'msg ' + kind;
+  el.textContent = text;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function meta(el, parts, replayText) {
+  let m = el.querySelector('.meta');
+  if (!m) { m = document.createElement('div'); m.className = 'meta'; el.appendChild(m); }
+  m.replaceChildren(...parts.map(p => Object.assign(document.createElement('span'), { textContent: p })));
+  if (replayText) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = 'Réécouter';
+    b.onclick = () => speak(replayText, el, parts.slice(0, 1));
+    m.appendChild(b);
+  }
+}
+
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) {
+    let msg = res.status + ' ' + res.statusText;
+    try { msg = (await res.json()).error || msg; } catch {}
+    throw new Error(msg);
+  }
+  return res;
+}
+
+// Plays s16le mono PCM as it streams in; returns time to first audio and audio length.
+async function speak(text, el, keep) {
+  audioCtx ??= new AudioContext();
+  await audioCtx.resume();
+  const start = performance.now();
+  const res = await post('/api/speak', { text });
+  const rate = Number(res.headers.get('X-Sample-Rate')) || 24000;
+  const reader = res.body.getReader();
+  let first = null, carry = null, samples = 0;
+  let next = audioCtx.currentTime + 0.05;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    let bytes = value;
+    if (carry) { bytes = new Uint8Array(carry.length + value.length); bytes.set(carry); bytes.set(value, carry.length); carry = null; }
+    if (bytes.length % 2) { carry = bytes.slice(-1); bytes = bytes.slice(0, -1); }
+    if (!bytes.length) continue;
+    first ??= performance.now() - start;
+    const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2);
+    const buf = audioCtx.createBuffer(1, pcm.length, rate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const node = audioCtx.createBufferSource();
+    node.buffer = buf; node.connect(audioCtx.destination);
+    next = Math.max(next, audioCtx.currentTime);
+    node.start(next);
+    next += buf.duration;
+    samples += pcm.length;
+    meta(el, [...keep, `premier son ${Math.round(first)} ms`, `${(samples / rate).toFixed(1).replace('.', ',')} s d'audio`]);
+  }
+  meta(el, [...keep, `premier son ${Math.round(first ?? 0)} ms`, `${(samples / rate).toFixed(1).replace('.', ',')} s d'audio`], text);
+}
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text || send.disabled) return;
+  input.value = '';
+  send.disabled = true;
+  add('user', text);
+  const pending = add('bot', '…');
+  try {
+    const res = await post('/api/reply', { text });
+    const { reply, ai_ms } = await res.json();
+    pending.textContent = reply || '(réponse vide)';
+    const keep = [`IA ${ai_ms} ms`];
+    meta(pending, keep);
+    if (reply) await speak(reply, pending, keep);
+  } catch (err) {
+    pending.remove();
+    add('error', 'Erreur : ' + err.message);
+  } finally {
+    send.disabled = false;
+    input.focus();
+  }
+});
+
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+});
+
+document.getElementById('reset').onclick = async () => {
+  await post('/api/reset', {});
+  log.replaceChildren(Object.assign(document.createElement('p'), { className: 'empty', textContent: 'Nouvelle conversation.' }));
+};
+</script>
+</body>
+</html>
