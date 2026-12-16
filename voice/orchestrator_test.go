@@ -5,6 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 	"github.com/stretchr/testify/assert"
 
 	"polynux/disgoroq/config"
@@ -38,12 +42,21 @@ func TestOrchestratorResolveSpeakerID(t *testing.T) {
 	assert.Equal(t, "fallback-user", o.resolveSpeakerID(conv, ""))
 }
 
-// recordingTTS fails every request, so that a test sees what would be said without a Discord
-// connection to play it on.
-type recordingTTS struct{ texts []string }
+// recordingTTS records what would be said. Its stream fails to start, or with streams set, it
+// starts and then playback fails for want of a Discord voice connection.
+type recordingTTS struct {
+	texts   []string
+	streams bool
+}
 
 func (r *recordingTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error) {
 	r.texts = append(r.texts, req.Text)
+	if r.streams {
+		chunks := make(chan StreamChunk, 1)
+		chunks <- StreamChunk{Data: make([]byte, 960), SampleRate: 24000}
+		close(chunks)
+		return chunks, nil
+	}
 	return nil, errors.New("no engine in this test")
 }
 func (r *recordingTTS) Generate(ctx context.Context, req *TTSRequest) ([]byte, error) {
@@ -51,12 +64,23 @@ func (r *recordingTTS) Generate(ctx context.Context, req *TTSRequest) ([]byte, e
 }
 func (r *recordingTTS) Close() error { return nil }
 
-func orchestratorInVoice(tts TTSClient) *Orchestrator {
+// recordingRest records the messages the bot would post.
+type recordingRest struct {
+	rest.Rest
+	posted []string
+}
+
+func (r *recordingRest) CreateMessage(channelID snowflake.ID, message discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error) {
+	r.posted = append(r.posted, message.Content)
+	return &discord.Message{}, nil
+}
+
+func orchestratorInVoice(tts TTSClient, posted *recordingRest) *Orchestrator {
 	cfg := config.DefaultConfig().Voice
-	// Text on: SpeakReply must still post nothing (the nil Discord client would panic).
+	// Text on, so that a test sees whether speaking posts the reply.
 	cfg.TTS.AlwaysSendText, cfg.TTS.FallbackToText = true, true
 	o := &Orchestrator{
-		manager:   NewManager(nil, cfg),
+		manager:   NewManager(&bot.Client{Rest: posted}, cfg),
 		ttsClient: tts,
 		config:    cfg,
 		sessions:  map[string]*VoiceConversation{},
@@ -67,19 +91,34 @@ func orchestratorInVoice(tts TTSClient) *Orchestrator {
 }
 
 func TestSpeakReplySpeaksTypedRepliesOfTheVoiceSession(t *testing.T) {
-	tts := &recordingTTS{}
-	o := orchestratorInVoice(tts)
+	tts, posted := &recordingTTS{}, &recordingRest{}
+	o := orchestratorInVoice(tts, posted)
 	o.SpeakReply(context.Background(), "g1", "111", "grave <:pepe:1> https://tenor.com/x")
 	o.SpeakReply(context.Background(), "g1", "222", "dans le vocal")
 	o.SpeakReply(context.Background(), "g1", "333", "ailleurs")
 	o.SpeakReply(context.Background(), "g2", "111", "autre serveur")
 	o.SpeakReply(context.Background(), "g1", "111", "https://tenor.com/seulement-un-gif")
 	assert.Equal(t, []string{"grave", "dans le vocal"}, tts.texts)
+	assert.Empty(t, posted.posted, "the typed reply is already in the channel")
+}
+
+// Speech that fails at either step: the typed reply posts nothing, the voice reply posts its
+// text first (AlwaysSendText) and again as the fallback (FallbackToText), as before.
+func TestOnlyVoiceRepliesPostTheirText(t *testing.T) {
+	for _, streams := range []bool{false, true} {
+		tts, posted := &recordingTTS{streams: streams}, &recordingRest{}
+		o := orchestratorInVoice(tts, posted)
+		o.SpeakReply(context.Background(), "g1", "111", "tapé")
+		assert.Empty(t, posted.posted, "streams=%v", streams)
+		assert.Error(t, o.Speak(context.Background(), "g1", "dit"))
+		assert.Equal(t, []string{"dit", "dit"}, posted.posted, "streams=%v", streams)
+		assert.Equal(t, []string{"tapé", "dit"}, tts.texts)
+	}
 }
 
 func TestSpeakReplyLeavesAVoiceTurnAlone(t *testing.T) {
 	tts := &recordingTTS{}
-	o := orchestratorInVoice(tts)
+	o := orchestratorInVoice(tts, &recordingRest{})
 	conv := o.sessions["g1"]
 	assert.True(t, o.beginProcessing(conv))
 	o.SpeakReply(context.Background(), "g1", "111", "pendant un tour de parole")
