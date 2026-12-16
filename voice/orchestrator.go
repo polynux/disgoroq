@@ -640,7 +640,7 @@ func (o *Orchestrator) processBufferedAudio(guildID, userID string, conv *VoiceC
 	defer o.endProcessing(conv)
 
 	conv.mu.Lock()
-	// Get audio from buffer with silence trimmed (prevents Whisper hallucinations)
+	// Get audio from buffer with silence trimmed
 	audio := conv.AudioBuffer.GetTrimmedAudio()
 	if userID == "" {
 		userID = conv.LastSpeakerID

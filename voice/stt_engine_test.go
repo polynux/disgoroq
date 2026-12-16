@@ -63,3 +63,16 @@ func TestEngineSTTClientErrors(t *testing.T) {
 	_, err := newTestSTTClient(url).Transcribe(context.Background(), []byte{0, 0})
 	assert.ErrorIs(t, err, ErrSTTUnavailable, "an engine that is down")
 }
+
+// The engine can go away after the status line (a restart, a timeout mid-body): the user still
+// gets the fallback message, which keys on ErrSTTUnavailable.
+func TestEngineSTTClientCutResponseIsUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"text":"sal`))
+	}))
+	defer server.Close()
+	_, err := newTestSTTClient(server.URL).Transcribe(context.Background(), []byte{0, 0})
+	assert.ErrorIs(t, err, ErrSTTUnavailable)
+}

@@ -198,8 +198,9 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   VRAM. From the prompt to the first 100 ms of speech, text then `/v1/tts`: 159 to 385 ms,
   median 206 ms; the text is 73 to 249 ms of it, which is all that streaming tokens into the
   voice could save.
-- An empty `VOICE_ENGINE_STT_DIR` or `VOICE_ENGINE_LLM_MODEL` leaves that model off (Compose
-  passes `${VAR:-}` as an empty value; clap refused it before). Luciole's GGUF goes in
+- An empty `VOICE_ENGINE_STT_DIR` or `VOICE_ENGINE_LLM_MODEL` leaves that model off (clap refused
+  an empty path before). In Compose, `VOICE_ENGINE_STT_DIR` defaults to `/stt/linagora-ctc` and
+  `VOICE_ENGINE_LLM_MODEL` to empty. Luciole's GGUF goes in
   `voice-engine/llm-models/`, mounted at `/llm`, and is ignored by git and Docker.
 - Not done yet: tokens streamed straight into the voice (the bot still asks for the whole reply,
   then sends it to `/v1/tts`).

@@ -45,7 +45,7 @@ func (p *AudioProcessor) BytesPerFrame() int {
 // Discord uses 48kHz stereo by default.
 func (p *AudioProcessor) FrameToPCM(opusFrame []byte) ([]byte, error) {
 	// For now, we return the frame as-is since we're working with
-	// pre-decoded PCM from whisper.cpp
+	// pre-decoded PCM
 	// In a full implementation, you'd use gopus to decode
 	return opusFrame, nil
 }
@@ -289,7 +289,7 @@ func (m *AudioBufferManager) GetAudio() []byte {
 }
 
 // GetTrimmedAudio returns the buffered audio with silence trimmed from start and end,
-// then clears the buffer. This prevents Whisper from hallucinating on pure silence.
+// then clears the buffer, so speech to text gets no stretches of pure silence.
 func (m *AudioBufferManager) GetTrimmedAudio() []byte {
 	trimmed := m.TrimSilence()
 	m.buffer.Reset()
@@ -324,7 +324,7 @@ func (m *AudioBufferManager) Clear() {
 }
 
 // TrimSilence removes silent frames from the beginning and end of the audio buffer.
-// This prevents Whisper from hallucinating on pure silence (common issue with "Sous-titres..." artifacts).
+// Speech to text then gets no stretches of pure silence to transcribe.
 // Returns the trimmed audio data.
 func (m *AudioBufferManager) TrimSilence() []byte {
 	audio := m.buffer.Bytes()

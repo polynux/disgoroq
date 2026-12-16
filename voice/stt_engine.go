@@ -50,7 +50,7 @@ func (c *EngineSTTClient) Transcribe(ctx context.Context, audio []byte) (string,
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("read STT response: %w", err)
+		return "", fmt.Errorf("%w: read STT response: %v", ErrSTTUnavailable, err)
 	}
 	var body struct {
 		Text  string `json:"text"`

@@ -109,8 +109,9 @@ struct ServeArgs {
     /// Model layers on the GPU (0: CPU only).
     #[arg(long, env = "VOICE_ENGINE_LLM_GPU_LAYERS", default_value_t = 99)]
     llm_gpu_layers: u32,
-    /// Context size in tokens (Luciole's Modelfile: 1024).
-    #[arg(long, env = "VOICE_ENGINE_LLM_CTX", default_value_t = 1024)]
+    /// Context size in tokens (Luciole's Modelfile: 1024); at least 64.
+    #[arg(long, env = "VOICE_ENGINE_LLM_CTX", default_value_t = 1024,
+          value_parser = clap::value_parser!(u32).range(64..))]
     llm_ctx: u32,
     /// CPU threads of the speech-to-text model.
     #[arg(long, env = "VOICE_ENGINE_STT_THREADS", default_value_t = 4)]
@@ -260,6 +261,14 @@ mod tests {
         let args = serve_args(&["--stt-dir", "", "--llm-model", ""]);
         assert!(args.stt_dir.0.is_none());
         assert!(args.llm_model.0.is_none());
+    }
+
+    // A context under two tokens crashed the model thread on the first request.
+    #[test]
+    fn a_tiny_context_is_refused_at_start() {
+        let argv = ["voice-engine", "serve", "--voices-dir", "v", "--llm-ctx"];
+        assert!(Cli::try_parse_from(argv.iter().chain(&["1"])).is_err());
+        assert!(Cli::try_parse_from(argv.iter().chain(&["1024"])).is_ok());
     }
 
     #[test]
