@@ -1,8 +1,26 @@
-# Docker Compose for DisgoroQ voice services.
-# Speech out comes from the Rust voice engine (voice-engine/), run natively on the host:
-# see docs/voice-engine.md.
+# Docker Compose for DisgoroQ voice services: the voice engine (speech out) and Whisper (speech
+# in). The bot runs on the host and reaches them on localhost. See docs/voice-engine.md.
 
 services:
+  # ===========================================================================
+  # Voice engine (Pocket TTS, CPU)
+  # ===========================================================================
+  voice-engine:
+    image: git.grossebeut.eu/polynux/disgoroq-voice-engine:latest
+    build: ./voice-engine
+    container_name: disgoroq-voice-engine
+    ports:
+      - "127.0.0.1:8890:8890"
+    environment:
+      # A <name>.safetensors file in voice-engine/voices/ (readable by uid 10001)
+      - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-me-french}
+    volumes:
+      - ./voice-engine/voices:/voices:ro
+      - voice-engine-cache:/home/engine/.cache
+    restart: unless-stopped
+    profiles:
+      - voice
+
   # ===========================================================================
   # Whisper.cpp STT Service (CPU)
   # ===========================================================================
@@ -32,15 +50,22 @@ services:
       - voice
 
 volumes:
+  voice-engine-cache:
+    driver: local
   whisper-sockets:
     driver: local
 
 # =============================================================================
 # Usage:
 #
-# Whisper STT:
-#   docker-compose --profile voice up -d whisper
+# Voice engine and Whisper:
+#   docker compose --profile voice pull voice-engine
+#   docker compose --profile voice up -d voice-engine whisper
 #
 # View logs:
-#   docker-compose logs -f whisper
+#   docker compose logs -f voice-engine
+#   docker compose logs -f whisper
+#
+# Check the engine:
+#   curl http://127.0.0.1:8890/health
 # =============================================================================
