@@ -249,73 +249,8 @@ func main() {
 	}
 
 	// Create AI service configuration from central config
-	aiServiceConfig := ai.ServiceConfig{
-		PrimaryProvider:             cfg.AI.PrimaryProvider,
-		VisionProvider:              cfg.AI.VisionProvider,
-		GroqAPIKey:                  cfg.AI.Groq.APIKey,
-		GroqModel:                   cfg.AI.Groq.Model,
-		GroqVisionModel:             cfg.AI.Groq.VisionModel,
-		GroqThinkingEnabled:         cfg.AI.Groq.ThinkingEnabled,
-		OllamaEnabled:               cfg.AI.Ollama.Enabled,
-		OllamaURL:                   cfg.AI.Ollama.URL,
-		OllamaModel:                 cfg.AI.Ollama.Model,
-		OllamaVisionModel:           cfg.AI.Ollama.VisionModel,
-		OllamaThinkingEnabled:       cfg.AI.Ollama.ThinkingEnabled,
-		OllamaCompletion:            cfg.AI.Ollama.Completion,
-		OllamaCompletionSpeaker:     cfg.AI.Ollama.CompletionSpeaker,
-		OllamaCompletionPromptChars: cfg.AI.Ollama.CompletionPromptChars,
-		OllamaCompletionBotLines:    cfg.AI.Ollama.CompletionBotLines,
-		OllamaCompletionMediaTags:   cfg.AI.Ollama.CompletionMediaTags,
-		OpencodeEnabled:             cfg.AI.Opencode.Enabled,
-		OpencodeBaseURL:             cfg.AI.Opencode.BaseURL,
-		OpencodeAPIKey:              cfg.AI.Opencode.APIKey,
-		OpencodeModel:               cfg.AI.Opencode.Model,
-		OpencodeVisionModel:         cfg.AI.Opencode.VisionModel,
-		OpencodeThinkingEnabled:     cfg.AI.Opencode.ThinkingEnabled,
-		OpenrouterEnabled:           cfg.AI.Openrouter.Enabled,
-		OpenrouterBaseURL:           cfg.AI.Openrouter.BaseURL,
-		OpenrouterAPIKey:            cfg.AI.Openrouter.APIKey,
-		OpenrouterModel:             cfg.AI.Openrouter.Model,
-		OpenrouterVisionModel:       cfg.AI.Openrouter.VisionModel,
-		OpenrouterThinkingEnabled:   cfg.AI.Openrouter.ThinkingEnabled,
-		RetryConfig: ai.RetryConfig{
-			MaxRetries:    cfg.AI.Retry.MaxRetries,
-			InitialDelay:  cfg.AI.Retry.InitialDelay,
-			MaxDelay:      cfg.AI.Retry.MaxDelay,
-			BackoffFactor: cfg.AI.Retry.BackoffFactor,
-			RetryOnEmpty:  cfg.AI.Retry.RetryOnEmpty,
-			RetryOnError:  cfg.AI.Retry.RetryOnError,
-		},
-		MinResponseLength: cfg.AI.MinResponseLength,
-		FallbackEnabled:   cfg.AI.FallbackEnabled,
-		FallbackOrder:     append([]string(nil), cfg.AI.FallbackOrder...),
-		AttachmentCache:   repo,
-		ToolConfig: ai.ToolRuntimeConfig{
-			Enabled:          cfg.AI.Tools.Enabled,
-			MaxRounds:        cfg.AI.Tools.MaxRounds,
-			MaxCallsPerRound: cfg.AI.Tools.MaxCallsPerRound,
-			MaxCallsTotal:    cfg.AI.Tools.MaxCallsTotal,
-			Timeout:          cfg.AI.Tools.Timeout,
-			Web: ai.WebToolConfig{
-				Enabled:              cfg.AI.Tools.Web.Enabled,
-				AllowedSchemes:       append([]string(nil), cfg.AI.Tools.Web.AllowedSchemes...),
-				UserAgent:            cfg.AI.Tools.Web.UserAgent,
-				MaxBytes:             cfg.AI.Tools.Web.MaxBytes,
-				MaxCharacters:        cfg.AI.Tools.Web.MaxCharacters,
-				AllowPrivateNetworks: cfg.AI.Tools.Web.AllowPrivateNetworks,
-			},
-			Search: ai.SearchToolConfig{
-				Enabled:         cfg.AI.Tools.Search.Enabled,
-				Provider:        cfg.AI.Tools.Search.Provider,
-				BaseURL:         cfg.AI.Tools.Search.BaseURL,
-				UserAgent:       cfg.AI.Tools.Search.UserAgent,
-				MaxResults:      cfg.AI.Tools.Search.MaxResults,
-				MaxCharacters:   cfg.AI.Tools.Search.MaxCharacters,
-				DefaultLanguage: cfg.AI.Tools.Search.DefaultLanguage,
-				SafeSearch:      cfg.AI.Tools.Search.SafeSearch,
-			},
-		},
-	}
+	aiServiceConfig := ai.ServiceConfigFromAppConfig(cfg.AI)
+	aiServiceConfig.AttachmentCache = repo
 	if mediaLibraryService != nil {
 		aiServiceConfig.MediaResolver = mediaLibraryService
 	}

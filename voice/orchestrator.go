@@ -266,19 +266,7 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 		instructions = prompt
 	} else {
 		// Use the voice system prompt (already includes voice context instructions)
-		instructions = o.currentVoiceSystemPrompt()
-
-		// Apply bot nickname template if needed
-		if strings.Contains(instructions, "{{.BotNick}}") {
-			tmpl, err := template.New("prompt").Parse(instructions)
-			if err == nil {
-				var result strings.Builder
-				data := map[string]string{"BotNick": botNick}
-				if err := tmpl.Execute(&result, data); err == nil {
-					instructions = result.String()
-				}
-			}
-		}
+		instructions = RenderVoicePrompt(o.currentVoiceSystemPrompt(), botNick)
 	}
 
 	// Get username for history
@@ -296,12 +284,10 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 		}
 	}
 
-	// Add user message to voice history
+	// The earlier turns, then the new message joins the history
 	botID := o.client.ID().String()
+	history := conv.History.GetHistory()
 	conv.History.AddMessage(userID, username, text, false)
-
-	// Build voice context from history
-	voiceContext := conv.History.FormatForContext()
 
 	// Build memory context if available
 	var memoryContext string
@@ -315,40 +301,6 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 				}
 			}
 		}
-	}
-
-	// Build messages including voice history for context
-	var messages []ai.Message
-
-	// Add voice history messages for context
-	if voiceContext != "" {
-		// Parse history and add to messages
-		// History format: "[Username]: message\n"
-		historyMsgs := conv.History.GetHistory()
-		for _, msg := range historyMsgs {
-			role := "user"
-			if msg.IsBot {
-				role = "assistant"
-			}
-			messages = append(messages, ai.Message{
-				Role:     role,
-				Content:  msg.Content,
-				AuthorID: msg.UserID,
-			})
-		}
-	}
-
-	// Add current message
-	messages = append(messages, ai.Message{
-		Role:     "user",
-		Content:  text,
-		AuthorID: userID,
-	})
-
-	// Add memory context to system prompt
-	systemPrompt := instructions
-	if memoryContext != "" {
-		systemPrompt += memoryContext
 	}
 
 	// Buffer message for memory
@@ -371,12 +323,14 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 	temperature := o.repo.GetTemperature(ctx, guildID)
 
 	// Call AI service
-	response, err := o.aiService.Chat(ctx, &ai.ChatRequest{
-		SystemPrompt: systemPrompt,
-		Messages:     messages,
-		Temperature:  temperature,
-		MaxTokens:    150, // Shorter responses for voice
-	})
+	response, err := o.aiService.Chat(ctx, VoiceTurn{
+		Instructions:  instructions,
+		MemoryContext: memoryContext,
+		History:       history,
+		UserID:        userID,
+		Text:          text,
+		Temperature:   temperature,
+	}.ChatRequest())
 
 	if err != nil {
 		logger.Error("AI chat failed in voice mode",
