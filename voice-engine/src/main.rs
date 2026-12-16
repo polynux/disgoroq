@@ -3,6 +3,7 @@
 
 mod api;
 mod bench;
+mod loudness;
 mod normalize;
 mod pcm;
 mod stt;
@@ -83,6 +84,9 @@ struct ServeArgs {
     /// rewritten and removed files are picked up without a restart.
     #[arg(long, env = "VOICE_ENGINE_VOICES_DIR")]
     voices_dir: PathBuf,
+    /// Loudness every voice is brought to, in LUFS (each voice gets a gain at load time).
+    #[arg(long, env = "VOICE_ENGINE_LOUDNESS", default_value_t = loudness::DEFAULT_TARGET_LUFS, allow_negative_numbers = true)]
+    loudness: f32,
     /// How often the voices directory is looked at, in milliseconds; 0 turns it off.
     #[arg(long, env = "VOICE_ENGINE_VOICES_POLL_MS", default_value_t = 2000)]
     voices_poll_ms: u64,
@@ -134,7 +138,7 @@ fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
 fn serve(args: ServeArgs) -> Result<()> {
     let model = load_model(&args.model)?;
     let voice_dir = voices::VoiceDir::open(&args.voices_dir, &args.default_voice, |path| {
-        model.get_state_for_audio_prompt(&path.to_string_lossy(), false)
+        api::load_voice(&model, path, args.loudness)
     })?;
     let voices = voice_dir.voices()?;
     let stt = args
@@ -142,7 +146,7 @@ fn serve(args: ServeArgs) -> Result<()> {
         .as_deref()
         .map(|dir| stt::Stt::load(dir, args.stt_threads))
         .transpose()?;
-    let engine = Arc::new(api::Engine::new(model, voices, stt));
+    let engine = Arc::new(api::Engine::new(model, voices, stt, args.loudness));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

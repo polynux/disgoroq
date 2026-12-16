@@ -3,7 +3,8 @@
 //! - `GET /health`: `{"sample_rate", "voices", "default_voice", "stt"}`. The voices follow the
 //!   voices directory: see `Engine::watch_voices`.
 //! - `POST /v1/tts` with `{"text", "voice"?}`: raw PCM (s16le, mono, at `sample_rate`),
-//!   streamed as it is generated; the text is normalized first (numbers in words). 400 with
+//!   streamed as it is generated, at the same loudness for every voice (see `calibrate`); the
+//!   text is normalized first (numbers in words). 400 with
 //!   `{"error"}` on a bad request. Generations run one at a time; a client that disconnects
 //!   stops its generation.
 //! - `POST /v1/stt` with raw PCM (s16le, mono, 16 kHz, at most 30 s): `{"text", "audio_ms",
@@ -15,6 +16,7 @@
 
 use crate::Backend;
 use crate::defaults::MAX_TOKEN_PER_CHUNK;
+use crate::loudness::{Limiter, gain_for, speech_level_db};
 use crate::model::{TtsModel, VoiceState};
 use crate::pcm::f32_to_s16le;
 use crate::stt::{Stt, Utterance};
@@ -36,7 +38,57 @@ use std::time::{Duration, SystemTime};
 /// Longer texts are refused: the bot caps its replies well below this.
 pub const MAX_TEXT_CHARS: usize = 4000;
 
-type EngineVoices = Voices<VoiceState<Backend>>;
+/// A voice and the gain that brings it to the engine's loudness target.
+pub struct Voice {
+    pub state: VoiceState<Backend>,
+    pub gain: f32,
+}
+
+/// Spoken once per voice at load time to measure how loud it is (about 10 s). A single sentence
+/// varied by 2 to 3 dB from reply to reply: three kinds of sentences average that out.
+const CALIBRATION_TEXT: &str = "Bonjour à tous, ceci est une phrase pour régler le volume de cette voix. \
+     Tu viens jouer ce soir avec nous, ou tu as encore du travail ? \
+     Franchement, c'était la meilleure partie de la semaine, on recommence demain !";
+
+/// Measures how loud a voice speaks and the gain that brings it to `target_lufs`.
+pub fn calibrate(
+    model: &TtsModel<Backend>,
+    state: VoiceState<Backend>,
+    target_lufs: f32,
+) -> anyhow::Result<Voice> {
+    let mut samples = Vec::new();
+    model.generate_audio_stream(
+        &state,
+        CALIBRATION_TEXT,
+        MAX_TOKEN_PER_CHUNK,
+        None,
+        &AtomicBool::new(false),
+        &mut |pcm: &[f32]| {
+            samples.extend_from_slice(pcm);
+            Ok(())
+        },
+    )?;
+    let level = speech_level_db(&samples, model.sample_rate())
+        .ok_or_else(|| anyhow::anyhow!("the voice said nothing on the calibration sentence"))?;
+    let gain = gain_for(level, target_lufs);
+    log::info!(
+        "Voice level {level:.1} dB, gain {:+.1} dB to reach {target_lufs} LUFS",
+        20.0 * gain.log10()
+    );
+    Ok(Voice { state, gain })
+}
+
+/// Reads a voice file written by `export-voice` and calibrates it.
+pub fn load_voice(
+    model: &TtsModel<Backend>,
+    path: &Path,
+    target_lufs: f32,
+) -> anyhow::Result<Voice> {
+    let state = model.get_state_for_audio_prompt(&path.to_string_lossy(), false)?;
+    calibrate(model, state, target_lufs)
+}
+
+type EngineVoices = Voices<Voice>;
 
 pub struct Engine {
     model: TtsModel<Backend>,
@@ -46,15 +98,23 @@ pub struct Engine {
     /// One generation at a time: they share the CPU threads.
     generation: Mutex<()>,
     stt: Option<Arc<Stt>>,
+    /// The loudness every voice is brought to, in LUFS.
+    target_lufs: f32,
 }
 
 impl Engine {
-    pub fn new(model: TtsModel<Backend>, voices: EngineVoices, stt: Option<Stt>) -> Self {
+    pub fn new(
+        model: TtsModel<Backend>,
+        voices: EngineVoices,
+        stt: Option<Stt>,
+        target_lufs: f32,
+    ) -> Self {
         Self {
             model,
             voices: RwLock::new(Arc::new(voices)),
             generation: Mutex::new(()),
             stt: stt.map(Arc::new),
+            target_lufs,
         }
     }
 
@@ -65,19 +125,15 @@ impl Engine {
             .clone()
     }
 
-    /// Reads a voice file written by `export-voice`.
-    pub fn load_voice(&self, path: &Path) -> anyhow::Result<VoiceState<Backend>> {
-        self.model
-            .get_state_for_audio_prompt(&path.to_string_lossy(), false)
+    /// Reads and calibrates a voice file, between two replies: calibrating speaks.
+    pub fn load_voice(&self, path: &Path) -> anyhow::Result<Voice> {
+        let _guard = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        load_voice(&self.model, path, self.target_lufs)
     }
 
     /// Looks at the voices directory every `every` and serves what changed there: new and
     /// rewritten files are loaded, removed ones dropped. Runs until the engine stops.
-    pub async fn watch_voices(
-        self: Arc<Self>,
-        mut dir: VoiceDir<VoiceState<Backend>>,
-        every: Duration,
-    ) {
+    pub async fn watch_voices(self: Arc<Self>, mut dir: VoiceDir<Voice>, every: Duration) {
         let mut ticks = tokio::time::interval(every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -325,9 +381,10 @@ async fn tts(
     std::thread::spawn(move || {
         let _guard = engine.generation.lock().unwrap_or_else(|e| e.into_inner());
         let stop = AtomicBool::new(false);
+        let mut limiter = Limiter::new(voice.gain, sample_rate);
         let mut on_chunk = |pcm: &[f32]| -> anyhow::Result<()> {
             if tx
-                .blocking_send(Ok(Bytes::from(f32_to_s16le(pcm))))
+                .blocking_send(Ok(Bytes::from(f32_to_s16le(&limiter.process(pcm)))))
                 .is_err()
             {
                 stop.store(true, Ordering::Relaxed);
@@ -336,7 +393,7 @@ async fn tts(
             Ok(())
         };
         let result = engine.model.generate_audio_stream(
-            &voice,
+            &voice.state,
             &text,
             MAX_TOKEN_PER_CHUNK,
             None,
@@ -372,6 +429,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// A loudness target different from the default, to see it applied.
+    const TARGET: f32 = -18.0;
+
     fn enabled() -> bool {
         std::env::var_os("VOICE_ENGINE_MODEL_TESTS").is_some()
     }
@@ -390,10 +450,11 @@ mod tests {
             let (config, origin) = crate::config::Config::load(Some("french"), None).unwrap();
             let model =
                 TtsModel::load(config, origin, &crate::model::LoadOptions::default()).unwrap();
-            let voice = model.get_state_for_audio_prompt("estelle", false).unwrap();
+            let state = model.get_state_for_audio_prompt("estelle", false).unwrap();
+            let voice = calibrate(&model, state, TARGET).unwrap();
             let voices = Voices::new(vec![("estelle".to_string(), voice)], "estelle").unwrap();
             let stt = stt_dir.map(|dir| Stt::load(&dir, 2).unwrap());
-            Arc::new(Engine::new(model, voices, stt))
+            Arc::new(Engine::new(model, voices, stt, TARGET))
         })
         .await
         .unwrap();
@@ -623,11 +684,14 @@ mod tests {
                 .export(&voices_dir.join("first.safetensors"))
                 .unwrap();
             let voice_dir = VoiceDir::open(&voices_dir, "first", |path| {
-                model.get_state_for_audio_prompt(&path.to_string_lossy(), false)
+                load_voice(&model, path, TARGET)
             })
             .unwrap();
             let voices = voice_dir.voices().unwrap();
-            (Arc::new(Engine::new(model, voices, None)), voice_dir)
+            (
+                Arc::new(Engine::new(model, voices, None, TARGET)),
+                voice_dir,
+            )
         })
         .await
         .unwrap();
@@ -690,5 +754,34 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speaks_at_the_target_loudness() {
+        if !enabled() {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1");
+            return;
+        }
+        let url = start().await;
+        let text = "Alors, on se retrouve ce soir pour la partie ? Il faudra être à l'heure, hein.";
+        let pcm = post(&url, serde_json::json!({ "text": text }))
+            .await
+            .bytes()
+            .await
+            .unwrap();
+        let samples: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
+            .collect();
+        let level = speech_level_db(&samples, 24000).unwrap();
+        // Replies vary by about 1.5 dB from one generation to the next.
+        assert!(
+            (level - TARGET).abs() < 2.5,
+            "level {level:.1} dB, target {TARGET}"
+        );
+        let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(peak <= crate::loudness::CEILING + 1e-3, "peak {peak}");
     }
 }
