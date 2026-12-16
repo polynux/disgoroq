@@ -261,7 +261,7 @@ async fn stt_once(State(engine): State<Arc<Engine>>, body: Bytes) -> Response {
     if utterance.duration() > crate::stt::MAX_UTTERANCE {
         return bad_request("audio is longer than 30 s");
     }
-    match transcribe_final(stt, utterance.take()).await {
+    match transcribe_final(stt, utterance.finish()).await {
         SttEvent::Final {
             text,
             audio_ms,
@@ -296,11 +296,19 @@ async fn partial_done(
     }
 }
 
+/// How an utterance ends: cut at the 30 s limit while the audio goes on, or ended by the client.
+#[derive(PartialEq)]
+enum Ending {
+    None,
+    Cut,
+    End,
+}
+
 async fn stt_session(stt: Arc<Stt>, mut socket: WebSocket) {
     let mut utterance = Utterance::default();
     let mut partial: Option<tokio::task::JoinHandle<String>> = None;
     loop {
-        let finish = tokio::select! {
+        let ending = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Binary(bytes))) => {
                     utterance.push_pcm(&bytes);
@@ -309,23 +317,23 @@ async fn stt_session(stt: Arc<Stt>, mut socket: WebSocket) {
                         let stt = stt.clone();
                         partial = Some(tokio::task::spawn_blocking(move || stt.transcribe(&samples)));
                     }
-                    utterance.is_full()
+                    if utterance.is_full() { Ending::Cut } else { Ending::None }
                 }
                 Some(Ok(Message::Text(text))) => {
                     if serde_json::from_str::<serde_json::Value>(&text)
                         .is_ok_and(|v| v["type"] == "end")
                     {
-                        true
+                        Ending::End
                     } else {
                         let error = SttEvent::Error { error: format!("unexpected message {text}") };
                         if !send_event(&mut socket, &error).await {
                             return;
                         }
-                        false
+                        Ending::None
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => false,
+                Some(Ok(_)) => Ending::None,
             },
             result = partial_done(&mut partial) => {
                 partial = None;
@@ -334,13 +342,18 @@ async fn stt_session(stt: Arc<Stt>, mut socket: WebSocket) {
                 {
                     return;
                 }
-                false
+                Ending::None
             }
         };
-        if finish {
+        if ending != Ending::None {
             // A partial still running is outdated by the final text: its result is dropped.
             partial = None;
-            let event = transcribe_final(stt.clone(), utterance.take()).await;
+            let samples = if ending == Ending::Cut {
+                utterance.take()
+            } else {
+                utterance.finish()
+            };
+            let event = transcribe_final(stt.clone(), samples).await;
             if !send_event(&mut socket, &event).await {
                 return;
             }

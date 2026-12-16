@@ -112,11 +112,17 @@ impl Utterance {
         self.samples.clone()
     }
 
-    /// The whole utterance, leaving an empty one for the next.
+    /// The audio so far, cut there while the stream goes on (the 30 s limit): a byte waiting for
+    /// the rest of its sample stays for the next message.
     pub fn take(&mut self) -> Vec<f32> {
         self.transcribed = 0;
-        self.odd = None;
         std::mem::take(&mut self.samples)
+    }
+
+    /// The whole utterance at its end: nothing carries over to the next one.
+    pub fn finish(&mut self) -> Vec<f32> {
+        self.odd = None;
+        self.take()
     }
 }
 
@@ -155,7 +161,7 @@ mod tests {
     fn pcm_is_scaled_to_unit_range() {
         let mut utterance = Utterance::default();
         utterance.push_pcm(&[0x00, 0x80, 0xff, 0x7f]);
-        assert_eq!(utterance.take(), vec![-1.0, 32767.0 / 32768.0]);
+        assert_eq!(utterance.finish(), vec![-1.0, 32767.0 / 32768.0]);
     }
 
     #[test]
@@ -164,11 +170,16 @@ mod tests {
         utterance.push_pcm(&[0x00, 0x80, 0xff]);
         utterance.push_pcm(&[0x7f, 0x00]);
         utterance.push_pcm(&[0x40]);
-        assert_eq!(utterance.take(), vec![-1.0, 32767.0 / 32768.0, 0.5]);
-        // A byte left over from one utterance does not leak into the next.
+        assert_eq!(utterance.finish(), vec![-1.0, 32767.0 / 32768.0, 0.5]);
+        // A byte left over from a finished utterance does not leak into the next.
         utterance.push_pcm(&[0x01]);
-        utterance.take();
+        utterance.finish();
         utterance.push_pcm(&[0x00, 0x40]);
-        assert_eq!(utterance.take(), vec![0.5]);
+        assert_eq!(utterance.finish(), vec![0.5]);
+        // A cut in the middle of the stream keeps it: the next message completes the sample.
+        utterance.push_pcm(&[0x00, 0x80, 0x00]);
+        assert_eq!(utterance.take(), vec![-1.0]);
+        utterance.push_pcm(&[0x40]);
+        assert_eq!(utterance.finish(), vec![0.5]);
     }
 }

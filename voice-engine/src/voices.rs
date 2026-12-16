@@ -158,9 +158,11 @@ impl<T> VoiceDir<T> {
             Some(name) => name.to_string(),
             None => {
                 let first = loaded.keys().next().cloned().unwrap_or_default();
-                log::info!(
-                    "Default voice: {first} (the first by name; set --default-voice to choose)"
-                );
+                if !first.is_empty() {
+                    log::info!(
+                        "Default voice: {first} (the first by name; set --default-voice to choose)"
+                    );
+                }
                 first
             }
         };
