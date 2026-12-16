@@ -1,6 +1,7 @@
 //! The HTTP API the Go bot calls.
 //!
-//! - `GET /health`: `{"sample_rate", "voices", "default_voice", "stt"}`.
+//! - `GET /health`: `{"sample_rate", "voices", "default_voice", "stt"}`. The voices follow the
+//!   voices directory: see `Engine::watch_voices`.
 //! - `POST /v1/tts` with `{"text", "voice"?}`: raw PCM (s16le, mono, at `sample_rate`),
 //!   streamed as it is generated; the text is normalized first (numbers in words). 400 with
 //!   `{"error"}` on a bad request. Generations run one at a time; a client that disconnects
@@ -14,10 +15,10 @@
 
 use crate::Backend;
 use crate::defaults::MAX_TOKEN_PER_CHUNK;
-use crate::model::TtsModel;
+use crate::model::{TtsModel, VoiceState};
 use crate::pcm::f32_to_s16le;
 use crate::stt::{Stt, Utterance};
-use crate::voices::Voices;
+use crate::voices::{VoiceDir, Voices};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -27,27 +28,88 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
 /// Longer texts are refused: the bot caps its replies well below this.
 pub const MAX_TEXT_CHARS: usize = 4000;
 
+type EngineVoices = Voices<VoiceState<Backend>>;
+
 pub struct Engine {
     model: TtsModel<Backend>,
-    voices: Voices<Backend>,
+    /// Swapped as a whole when the voices directory changes; a request keeps the voice it
+    /// started with.
+    voices: RwLock<Arc<EngineVoices>>,
     /// One generation at a time: they share the CPU threads.
     generation: Mutex<()>,
     stt: Option<Arc<Stt>>,
 }
 
 impl Engine {
-    pub fn new(model: TtsModel<Backend>, voices: Voices<Backend>, stt: Option<Stt>) -> Self {
+    pub fn new(model: TtsModel<Backend>, voices: EngineVoices, stt: Option<Stt>) -> Self {
         Self {
             model,
-            voices,
+            voices: RwLock::new(Arc::new(voices)),
             generation: Mutex::new(()),
             stt: stt.map(Arc::new),
+        }
+    }
+
+    fn voices(&self) -> Arc<EngineVoices> {
+        self.voices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Reads a voice file written by `export-voice`.
+    pub fn load_voice(&self, path: &Path) -> anyhow::Result<VoiceState<Backend>> {
+        self.model
+            .get_state_for_audio_prompt(&path.to_string_lossy(), false)
+    }
+
+    /// Looks at the voices directory every `every` and serves what changed there: new and
+    /// rewritten files are loaded, removed ones dropped. Runs until the engine stops.
+    pub async fn watch_voices(
+        self: Arc<Self>,
+        mut dir: VoiceDir<VoiceState<Backend>>,
+        every: Duration,
+    ) {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let engine = self.clone();
+            let refreshed = tokio::task::spawn_blocking(move || {
+                let changes = dir.refresh(SystemTime::now(), |path| engine.load_voice(path));
+                (dir, changes)
+            })
+            .await;
+            let Ok((returned, changes)) = refreshed else {
+                log::error!("The voices watcher panicked; voices are no longer refreshed");
+                return;
+            };
+            dir = returned;
+            match changes {
+                Ok(changes) if changes.changed() => match dir.voices() {
+                    Ok(voices) => {
+                        log::info!(
+                            "Voices: added {:?}, updated {:?}, removed {:?}; now {:?}",
+                            changes.added,
+                            changes.updated,
+                            changes.removed,
+                            voices.names()
+                        );
+                        *self.voices.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(voices);
+                    }
+                    Err(e) => log::error!("Voices not updated: {e:#}"),
+                },
+                Ok(_) => {}
+                Err(e) => log::warn!("Cannot refresh the voices: {e:#}"),
+            }
         }
     }
 }
@@ -85,15 +147,11 @@ fn bad_request(message: impl Into<String>) -> Response {
 }
 
 async fn health(State(engine): State<Arc<Engine>>) -> Json<Health> {
+    let voices = engine.voices();
     Json(Health {
         sample_rate: engine.model.sample_rate(),
-        voices: engine
-            .voices
-            .names()
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        default_voice: engine.voices.default_name().to_string(),
+        voices: voices.names().into_iter().map(String::from).collect(),
+        default_voice: voices.default_name().to_string(),
         stt: engine.stt.is_some(),
     })
 }
@@ -248,11 +306,12 @@ async fn tts(
     if request.text.chars().count() > MAX_TEXT_CHARS {
         return bad_request(format!("text is longer than {MAX_TEXT_CHARS} characters"));
     }
-    let Some(voice) = engine.voices.get(request.voice.as_deref()) else {
+    let voices = engine.voices();
+    let Some(voice) = voices.get(request.voice.as_deref()) else {
         return bad_request(format!(
             "unknown voice {:?}, available: {:?}",
             request.voice.unwrap_or_default(),
-            engine.voices.names()
+            voices.names()
         ));
     };
 
@@ -545,5 +604,91 @@ mod tests {
             assert!(partials >= 1, "utterance {utterance}: no partial");
             assert!(text.contains("soir"), "utterance {utterance}: {text}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follows_the_voices_directory() {
+        if !enabled() {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let voices_dir = dir.path().to_path_buf();
+        let engine = tokio::task::spawn_blocking(move || {
+            let (config, origin) = crate::config::Config::load(Some("french"), None).unwrap();
+            let model =
+                TtsModel::load(config, origin, &crate::model::LoadOptions::default()).unwrap();
+            let estelle = model.get_state_for_audio_prompt("estelle", false).unwrap();
+            estelle
+                .export(&voices_dir.join("first.safetensors"))
+                .unwrap();
+            let voice_dir = VoiceDir::open(&voices_dir, "first", |path| {
+                model.get_state_for_audio_prompt(&path.to_string_lossy(), false)
+            })
+            .unwrap();
+            let voices = voice_dir.voices().unwrap();
+            (Arc::new(Engine::new(model, voices, None)), voice_dir)
+        })
+        .await
+        .unwrap();
+        let (engine, voice_dir) = engine;
+        tokio::spawn(
+            engine
+                .clone()
+                .watch_voices(voice_dir, Duration::from_millis(100)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(engine)).await.unwrap() });
+
+        let voices_now = || async {
+            let health: Health = reqwest::get(format!("{url}/health"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            health.voices
+        };
+        let wait_for = |want: Vec<&'static str>| async move {
+            for _ in 0..50 {
+                if voices_now().await == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!(
+                "voices never became {want:?}, still {:?}",
+                voices_now().await
+            );
+        };
+        assert_eq!(voices_now().await, vec!["first"]);
+
+        // A voice copied in as `make voice` writes it, dated a while ago so that it has settled.
+        let second = dir.path().join("second.safetensors");
+        std::fs::copy(dir.path().join("first.safetensors"), &second).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        wait_for(vec!["first", "second"]).await;
+        let response = post(
+            &url,
+            serde_json::json!({"text": "Salut.", "voice": "second"}),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert!(!response.bytes().await.unwrap().is_empty());
+
+        std::fs::remove_file(&second).unwrap();
+        wait_for(vec!["first"]).await;
+        let response = post(
+            &url,
+            serde_json::json!({"text": "Salut.", "voice": "second"}),
+        )
+        .await;
+        assert_eq!(response.status(), 400);
     }
 }

@@ -79,9 +79,13 @@ struct ModelArgs {
 struct ServeArgs {
     #[command(flatten)]
     model: ModelArgs,
-    /// Directory of <name>.safetensors voice files, all loaded at start.
+    /// Directory of <name>.safetensors voice files, all loaded at start, then followed: new,
+    /// rewritten and removed files are picked up without a restart.
     #[arg(long, env = "VOICE_ENGINE_VOICES_DIR")]
     voices_dir: PathBuf,
+    /// How often the voices directory is looked at, in milliseconds; 0 turns it off.
+    #[arg(long, env = "VOICE_ENGINE_VOICES_POLL_MS", default_value_t = 2000)]
+    voices_poll_ms: u64,
     /// Voice used when a request names none.
     #[arg(long, env = "VOICE_ENGINE_DEFAULT_VOICE")]
     default_voice: String,
@@ -129,7 +133,10 @@ fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
 
 fn serve(args: ServeArgs) -> Result<()> {
     let model = load_model(&args.model)?;
-    let voices = voices::Voices::load_dir(&model, &args.voices_dir, &args.default_voice)?;
+    let voice_dir = voices::VoiceDir::open(&args.voices_dir, &args.default_voice, |path| {
+        model.get_state_for_audio_prompt(&path.to_string_lossy(), false)
+    })?;
+    let voices = voice_dir.voices()?;
     let stt = args
         .stt_dir
         .as_deref()
@@ -142,6 +149,10 @@ fn serve(args: ServeArgs) -> Result<()> {
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
         log::info!("Serving on http://{}", listener.local_addr()?);
+        if args.voices_poll_ms > 0 {
+            let every = std::time::Duration::from_millis(args.voices_poll_ms);
+            tokio::spawn(engine.clone().watch_voices(voice_dir, every));
+        }
         axum::serve(listener, api::router(engine))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
