@@ -162,3 +162,14 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   LINAGORA as teacher. It also gives milestone 4 the streaming encoder it needs.
 - The Discord path still uses the Whisper client (`voice/stt_client.go`); it moves to the
   engine's `/v1/stt` next, then `whisper/` is deleted.
+
+## Voices: live reload and loudness (2026-12-16)
+
+- The engine follows `voices/` every 2 s (`--voices-poll-ms`): `make voice` needs no restart.
+  New and rewritten files load once they have not changed for a second; a file that fails to
+  load keeps the previous version; the default voice stays loaded if its file goes.
+- A cloned voice speaks as loud as its clip (-36 to -21 LUFS on the first four). Each voice
+  speaks three calibration sentences when it loads (about 2 s of CPU) and gets a gain towards
+  `--loudness` (default -16 LUFS); replies go through a limiter under -1 dBFS. Measured on the
+  four voices: -19.4 to -16.9 LUFS, against -35.7 to -21.5 before. A reply still varies by about
+  1.5 dB from one generation to the next.
