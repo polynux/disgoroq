@@ -173,3 +173,19 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
   `--loudness` (default -16 LUFS); replies go through a limiter under -1 dBFS. Measured on the
   four voices: -19.4 to -16.9 LUFS, against -35.7 to -21.5 before. A reply still varies by about
   1.5 dB from one generation to the next.
+
+## Milestone 2, first slice: Luciole in the engine (2026-12-16)
+
+- `--llm-model <file.gguf>` loads Luciole with llama.cpp (llama-cpp-2) on one thread and serves
+  the raw, non-streamed `POST /api/generate` the bot already sends Ollama in completion mode. The
+  bot needs no change: `ai.ollama.url` points at the engine. Prompt building stays in Go.
+- Sampling follows Luciole's Modelfile (temperature 0.9, top_k 50, top_p 0.95, repeat penalty
+  1.1 over 64 tokens, stop at a newline, 1024-token context); a request's options override it.
+- Checked against Ollama on the same prompt: same prompt token count (30), replies of the same
+  kind. On this PC's CPU, 0.3 to 0.7 s per reply; on the GPU it needs the `cuda` build.
+- llama.cpp's `common` library is left out: its static `std::regex` objects crashed at start
+  against the ones in sherpa-onnx's prebuilt libraries (two libstdc++ builds in one binary).
+- The CUDA image (`docker build --target cuda`) is built with CUDA 12 for sm_61 (msi's GTX 1060)
+  and sm_89.
+- Not done yet: tokens streamed straight into the voice (the bot still asks for the whole reply,
+  then sends it to `/v1/tts`).
