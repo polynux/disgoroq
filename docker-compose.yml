@@ -14,8 +14,11 @@ services:
     environment:
       # A <name>.safetensors file in voice-engine/voices/ (readable by uid 10001)
       - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-me-french}
+      # Speech to text: `make stt-model` exports it to voice-engine/stt-models/
+      - VOICE_ENGINE_STT_DIR=/stt/linagora-ctc
     volumes:
       - ./voice-engine/voices:/voices:ro
+      - ./voice-engine/stt-models:/stt:ro
       - voice-engine-cache:/home/engine/.cache
     restart: unless-stopped
     profiles:

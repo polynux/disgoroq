@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-integration test-all run build voicetest voice clean help
+.PHONY: test test-unit test-integration test-all run build voicetest voice stt-model clean help
 
 # go-libsql ships an archive with LLVM bitcode, which Go 1.26+ refuses to link
 # ("disallowed LTO section"): build with the go.mod version until it is upgraded.
@@ -39,6 +39,12 @@ voicetest:
 voice:
 	@voice-engine/make-voice.sh "$(CLIP)" "$(NAME)"
 
+# Exports the speech-to-text model (LINAGORA French FastConformer, CTC head) to ONNX, in a
+# throwaway NeMo environment (a few GB, downloaded once into the uv cache).
+stt-model:
+	@nice -n 19 uv run --no-project --python 3.12 --with "nemo_toolkit[asr]" --with onnx --with onnxruntime \
+		python voice-engine/stt-export/export_linagora_ctc.py --out voice-engine/stt-models/linagora-ctc
+
 clean:
 	@echo "Cleaning build artifacts..."
 	@rm -f disgoroq
@@ -54,5 +60,6 @@ help:
 	@echo "  build      - Build the bot binary"
 	@echo "  voicetest  - Run the voice test page (ARGS=\"-voice me-french\" to pass flags)"
 	@echo "  voice      - Clone a voice: make voice CLIP=clip.wav NAME=my-voice"
+	@echo "  stt-model  - Export the speech-to-text model to voice-engine/stt-models/"
 	@echo "  clean      - Remove build artifacts"
 	@echo "  help       - Show this help message"

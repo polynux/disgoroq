@@ -1,18 +1,27 @@
 //! The HTTP API the Go bot calls.
 //!
-//! - `GET /health`: `{"sample_rate", "voices", "default_voice"}`.
+//! - `GET /health`: `{"sample_rate", "voices", "default_voice", "stt"}`.
 //! - `POST /v1/tts` with `{"text", "voice"?}`: raw PCM (s16le, mono, at `sample_rate`),
-//!   streamed as it is generated; the text is normalized first (numbers in words). 400 with `{"error"}` on a bad request. Generations run one at
-//!   a time; a client that disconnects stops its generation.
+//!   streamed as it is generated; the text is normalized first (numbers in words). 400 with
+//!   `{"error"}` on a bad request. Generations run one at a time; a client that disconnects
+//!   stops its generation.
+//! - `POST /v1/stt` with raw PCM (s16le, mono, 16 kHz, at most 30 s): `{"text", "audio_ms",
+//!   "decode_ms"}`. 503 when the engine runs without a speech-to-text model.
+//! - `GET /v1/stt/stream`, a WebSocket: binary messages carry PCM as above; the engine answers
+//!   `{"type": "partial", "text"}` as the audio grows, and `{"type": "final", "text",
+//!   "audio_ms", "decode_ms"}` after the client sends `{"type": "end"}` (or after 30 s of
+//!   audio). The socket then takes the next utterance.
 
 use crate::Backend;
 use crate::defaults::MAX_TOKEN_PER_CHUNK;
 use crate::model::TtsModel;
 use crate::pcm::f32_to_s16le;
+use crate::stt::{Stt, Utterance};
 use crate::voices::Voices;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,14 +38,16 @@ pub struct Engine {
     voices: Voices<Backend>,
     /// One generation at a time: they share the CPU threads.
     generation: Mutex<()>,
+    stt: Option<Arc<Stt>>,
 }
 
 impl Engine {
-    pub fn new(model: TtsModel<Backend>, voices: Voices<Backend>) -> Self {
+    pub fn new(model: TtsModel<Backend>, voices: Voices<Backend>, stt: Option<Stt>) -> Self {
         Self {
             model,
             voices,
             generation: Mutex::new(()),
+            stt: stt.map(Arc::new),
         }
     }
 }
@@ -45,6 +56,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/tts", post(tts))
+        .route("/v1/stt", post(stt_once))
+        .route("/v1/stt/stream", get(stt_stream))
         .with_state(engine)
 }
 
@@ -53,6 +66,7 @@ pub struct Health {
     pub sample_rate: usize,
     pub voices: Vec<String>,
     pub default_voice: String,
+    pub stt: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +94,144 @@ async fn health(State(engine): State<Arc<Engine>>) -> Json<Health> {
             .map(String::from)
             .collect(),
         default_voice: engine.voices.default_name().to_string(),
+        stt: engine.stt.is_some(),
     })
+}
+
+fn stt_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "no speech-to-text model: start with --stt-dir" })),
+    )
+        .into_response()
+}
+
+/// What the speech-to-text endpoints answer.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SttEvent {
+    Partial {
+        text: String,
+    },
+    Final {
+        text: String,
+        audio_ms: u64,
+        decode_ms: u64,
+    },
+    Error {
+        error: String,
+    },
+}
+
+/// Transcribes a whole utterance off the async threads.
+async fn transcribe_final(stt: Arc<Stt>, samples: Vec<f32>) -> SttEvent {
+    let audio_ms = (samples.len() * 1000 / crate::stt::SAMPLE_RATE) as u64;
+    match tokio::task::spawn_blocking(move || crate::stt::timed(&stt, &samples)).await {
+        Ok((text, took)) => SttEvent::Final {
+            text,
+            audio_ms,
+            decode_ms: took.as_millis() as u64,
+        },
+        Err(e) => SttEvent::Error {
+            error: format!("transcription failed: {e}"),
+        },
+    }
+}
+
+async fn stt_once(State(engine): State<Arc<Engine>>, body: Bytes) -> Response {
+    let Some(stt) = engine.stt.clone() else {
+        return stt_unavailable();
+    };
+    let mut utterance = Utterance::default();
+    utterance.push_pcm(&body);
+    if utterance.duration() > crate::stt::MAX_UTTERANCE {
+        return bad_request("audio is longer than 30 s");
+    }
+    match transcribe_final(stt, utterance.take()).await {
+        SttEvent::Final {
+            text,
+            audio_ms,
+            decode_ms,
+        } => {
+            Json(serde_json::json!({ "text": text, "audio_ms": audio_ms, "decode_ms": decode_ms }))
+                .into_response()
+        }
+        other => (StatusCode::INTERNAL_SERVER_ERROR, Json(other)).into_response(),
+    }
+}
+
+async fn stt_stream(State(engine): State<Arc<Engine>>, ws: WebSocketUpgrade) -> Response {
+    let Some(stt) = engine.stt.clone() else {
+        return stt_unavailable();
+    };
+    ws.on_upgrade(move |socket| stt_session(stt, socket))
+}
+
+async fn send_event(socket: &mut WebSocket, event: &SttEvent) -> bool {
+    let json = serde_json::to_string(event).expect("events serialize");
+    socket.send(Message::Text(json.into())).await.is_ok()
+}
+
+/// The partial transcription in flight, if any; pending forever otherwise.
+async fn partial_done(
+    partial: &mut Option<tokio::task::JoinHandle<String>>,
+) -> Result<String, tokio::task::JoinError> {
+    match partial {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn stt_session(stt: Arc<Stt>, mut socket: WebSocket) {
+    let mut utterance = Utterance::default();
+    let mut partial: Option<tokio::task::JoinHandle<String>> = None;
+    loop {
+        let finish = tokio::select! {
+            message = socket.recv() => match message {
+                Some(Ok(Message::Binary(bytes))) => {
+                    utterance.push_pcm(&bytes);
+                    if !utterance.is_full() && partial.is_none() && utterance.wants_partial() {
+                        let samples = utterance.snapshot();
+                        let stt = stt.clone();
+                        partial = Some(tokio::task::spawn_blocking(move || stt.transcribe(&samples)));
+                    }
+                    utterance.is_full()
+                }
+                Some(Ok(Message::Text(text))) => {
+                    if serde_json::from_str::<serde_json::Value>(&text)
+                        .is_ok_and(|v| v["type"] == "end")
+                    {
+                        true
+                    } else {
+                        let error = SttEvent::Error { error: format!("unexpected message {text}") };
+                        if !send_event(&mut socket, &error).await {
+                            return;
+                        }
+                        false
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => false,
+            },
+            result = partial_done(&mut partial) => {
+                partial = None;
+                if let Ok(text) = result
+                    && !send_event(&mut socket, &SttEvent::Partial { text }).await
+                {
+                    return;
+                }
+                false
+            }
+        };
+        if finish {
+            // A partial still running is outdated by the final text: its result is dropped.
+            partial = None;
+            let event = transcribe_final(stt.clone(), utterance.take()).await;
+            if !send_event(&mut socket, &event).await {
+                return;
+            }
+        }
+    }
 }
 
 async fn tts(
@@ -166,14 +317,24 @@ mod tests {
         std::env::var_os("VOICE_ENGINE_MODEL_TESTS").is_some()
     }
 
+    /// The speech-to-text model directory for the tests that need one.
+    fn stt_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("VOICE_ENGINE_STT_DIR").map(Into::into)
+    }
+
     async fn start() -> String {
-        let engine = tokio::task::spawn_blocking(|| {
+        start_with(None).await
+    }
+
+    async fn start_with(stt_dir: Option<std::path::PathBuf>) -> String {
+        let engine = tokio::task::spawn_blocking(move || {
             let (config, origin) = crate::config::Config::load(Some("french"), None).unwrap();
             let model =
                 TtsModel::load(config, origin, &crate::model::LoadOptions::default()).unwrap();
             let voice = model.get_state_for_audio_prompt("estelle", false).unwrap();
             let voices = Voices::new(vec![("estelle".to_string(), voice)], "estelle").unwrap();
-            Arc::new(Engine::new(model, voices))
+            let stt = stt_dir.map(|dir| Stt::load(&dir, 2).unwrap());
+            Arc::new(Engine::new(model, voices, stt))
         })
         .await
         .unwrap();
@@ -264,5 +425,125 @@ mod tests {
         .expect("the engine is still busy with the abandoned request");
         assert_eq!(status, 200);
         assert!(!pcm.is_empty());
+    }
+
+    /// Speaks `text` with the engine and returns it as 16 kHz s16le PCM, ready to be heard.
+    async fn spoken(url: &str, text: &str) -> Vec<u8> {
+        let response = post(url, serde_json::json!({ "text": text })).await;
+        assert_eq!(response.status(), 200);
+        let pcm = response.bytes().await.unwrap();
+        let samples: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
+            .collect();
+        let resampled = ptts::audio::resample(samples, 24000, crate::stt::SAMPLE_RATE).unwrap();
+        f32_to_s16le(&resampled)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speech_to_text_is_unavailable_without_a_model() {
+        if !enabled() {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1");
+            return;
+        }
+        let url = start().await;
+        let health: Health = reqwest::get(format!("{url}/health"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!health.stt);
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/stt"))
+            .body(vec![0u8; 3200])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hears_what_it_says() {
+        let Some(dir) = stt_dir().filter(|_| enabled()) else {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1 and VOICE_ENGINE_STT_DIR");
+            return;
+        };
+        let url = start_with(Some(dir)).await;
+        let pcm = spoken(&url, "Bonjour, j'ai mangé trois pizzas hier soir.").await;
+
+        let heard: serde_json::Value = reqwest::Client::new()
+            .post(format!("{url}/v1/stt"))
+            .body(pcm.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let text = heard["text"].as_str().unwrap();
+        // The model writes numbers in words and may misspell "pizzas" ("pizas").
+        assert!(
+            text.contains("trois") && text.contains("hier soir"),
+            "{heard}"
+        );
+        assert!(heard["audio_ms"].as_u64().unwrap() > 1000, "{heard}");
+
+        let long = vec![0u8; 31 * crate::stt::SAMPLE_RATE * 2];
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/stt"))
+            .body(long)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streams_partials_then_a_final_text_per_utterance() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let Some(dir) = stt_dir().filter(|_| enabled()) else {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1 and VOICE_ENGINE_STT_DIR");
+            return;
+        };
+        let url = start_with(Some(dir)).await;
+        let pcm = spoken(&url, "Salut, tu viens jouer ce soir avec nous ?").await;
+        let ws_url = format!("{}/v1/stt/stream", url.replacen("http", "ws", 1));
+        let (mut socket, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+
+        for utterance in 0..2 {
+            // 100 ms frames, a bit faster than real time.
+            for frame in pcm.chunks(crate::stt::SAMPLE_RATE / 10 * 2) {
+                socket
+                    .send(WsMessage::binary(frame.to_vec()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            socket
+                .send(WsMessage::text(r#"{"type":"end"}"#))
+                .await
+                .unwrap();
+            let mut partials = 0;
+            let text = loop {
+                let message = tokio::time::timeout(Duration::from_secs(20), socket.next())
+                    .await
+                    .expect("no answer")
+                    .unwrap()
+                    .unwrap();
+                let event: SttEvent = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                match event {
+                    SttEvent::Partial { .. } => partials += 1,
+                    SttEvent::Final { text, .. } => break text,
+                    SttEvent::Error { error } => panic!("{error}"),
+                }
+            };
+            assert!(partials >= 1, "utterance {utterance}: no partial");
+            assert!(text.contains("soir"), "utterance {utterance}: {text}");
+        }
     }
 }

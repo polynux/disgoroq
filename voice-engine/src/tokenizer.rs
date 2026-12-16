@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 pub enum Tokenizer {
+    // disgoroq: SentencePiece is an optional feature, see VENDORED.md.
+    #[cfg(feature = "sentencepiece")]
     SentencePiece(sentencepiece::SentencePieceProcessor),
     Json(Box<tokenizers::Tokenizer>),
 }
@@ -26,8 +28,31 @@ impl Tokenizer {
             }
             Ok(Self::Json(Box::new(tokenizer)))
         } else {
+            Self::load_sentencepiece(n_bins, tokenizer_path, &local_path)
+        }
+    }
+
+    #[cfg(not(feature = "sentencepiece"))]
+    fn load_sentencepiece(
+        _n_bins: usize,
+        tokenizer_path: &str,
+        _local_path: &std::path::Path,
+    ) -> Result<Self> {
+        bail!(
+            "{tokenizer_path} is a SentencePiece tokenizer: build with --features sentencepiece \
+             (it cannot be linked together with the speech-to-text model)"
+        )
+    }
+
+    #[cfg(feature = "sentencepiece")]
+    fn load_sentencepiece(
+        n_bins: usize,
+        tokenizer_path: &str,
+        local_path: &std::path::Path,
+    ) -> Result<Self> {
+        {
             log::info!("Loading sentencepiece tokenizer from {tokenizer_path}");
-            let sp = sentencepiece::SentencePieceProcessor::open(&local_path)
+            let sp = sentencepiece::SentencePieceProcessor::open(local_path)
                 .with_context(|| format!("cannot load {}", local_path.display()))?;
             if sp.len() != n_bins {
                 bail!(
@@ -41,6 +66,7 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         match self {
+            #[cfg(feature = "sentencepiece")]
             Self::SentencePiece(sp) => Ok(sp.encode(text)?.into_iter().map(|p| p.id).collect()),
             // `add_special_tokens` as in Python's `Tokenizer.encode` default.
             Self::Json(tok) => Ok(tok
@@ -53,6 +79,7 @@ impl Tokenizer {
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         match self {
+            #[cfg(feature = "sentencepiece")]
             Self::SentencePiece(sp) => Ok(sp.decode_piece_ids(ids)?),
             Self::Json(tok) => tok.decode(ids, true).map_err(|e| anyhow::anyhow!("{e}")),
         }

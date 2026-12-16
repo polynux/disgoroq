@@ -17,7 +17,7 @@ ptts = { git = "https://github.com/gabrieldemarmiesse/xn-ptts", rev = "7efa26973
 xn = "0.2.11"
 
 anyhow = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 half = "2"
 hf-hub = { version = "1.0", features = ["blocking"] }
@@ -28,7 +28,8 @@ rand_distr = "0.5"
 regex = "1"
 reqwest = { version = "0.13", features = ["blocking"] }
 safetensors = "0.7"
-sentencepiece = { version = "0.14", features = ["static"] }
+sentencepiece = { version = "0.14", features = ["static"], optional = true }
+sherpa-onnx = "2.0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -39,8 +40,15 @@ tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net"] }
 tokio-stream = "0.1"
 
+[features]
+# The 6 small English Pocket TTS models use a SentencePiece tokenizer. Its protobuf clashes with
+# ONNX Runtime's in sherpa-onnx at link time, so it is off: the French model does not need it.
+sentencepiece = ["dep:sentencepiece"]
+
 [dev-dependencies]
+futures-util = "0.3.34"
 proptest = "1"
+tokio-tungstenite = "0.30.0"
 
 [profile.release]
 codegen-units = 1

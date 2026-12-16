@@ -5,10 +5,7 @@
 #   Binary only:  docker build --target binary --output type=local,dest=voice-engine/dist voice-engine
 
 FROM rust:1-bookworm AS build
-# CMake and a C++ compiler build the SentencePiece tokenizer.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake \
-    && rm -rf /var/lib/apt/lists/*
+# sherpa-onnx (speech to text) downloads its prebuilt static libraries from GitHub at build time.
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -29,7 +26,8 @@ COPY --from=build /voice-engine /usr/local/bin/voice-engine
 USER engine
 # Model weights download on first start into /home/engine/.cache: keep it on a volume, which
 # Docker creates owned by the engine user from the folder above. Voices are <name>.safetensors
-# files mounted at /voices, readable by uid 10001.
+# files mounted at /voices, readable by uid 10001. The speech-to-text model (`make stt-model`)
+# is mounted too, with VOICE_ENGINE_STT_DIR pointing at it.
 ENV VOICE_ENGINE_HOST=0.0.0.0 \
     VOICE_ENGINE_PORT=8890 \
     VOICE_ENGINE_VOICES_DIR=/voices

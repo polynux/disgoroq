@@ -5,6 +5,7 @@ mod api;
 mod bench;
 mod normalize;
 mod pcm;
+mod stt;
 mod voices;
 
 // Vendored from kyutai-labs/pocket-tts rust/ (MIT); parts the engine does not call stay as they
@@ -88,6 +89,13 @@ struct ServeArgs {
     host: String,
     #[arg(long, env = "VOICE_ENGINE_PORT", default_value_t = 8890)]
     port: u16,
+    /// Speech-to-text model directory (model.int8.onnx and tokens.txt, from
+    /// stt-export/export_linagora_ctc.py). Without it the engine only speaks.
+    #[arg(long, env = "VOICE_ENGINE_STT_DIR")]
+    stt_dir: Option<PathBuf>,
+    /// CPU threads of the speech-to-text model.
+    #[arg(long, env = "VOICE_ENGINE_STT_THREADS", default_value_t = 4)]
+    stt_threads: i32,
 }
 
 #[derive(Args)]
@@ -122,7 +130,12 @@ fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
 fn serve(args: ServeArgs) -> Result<()> {
     let model = load_model(&args.model)?;
     let voices = voices::Voices::load_dir(&model, &args.voices_dir, &args.default_voice)?;
-    let engine = Arc::new(api::Engine::new(model, voices));
+    let stt = args
+        .stt_dir
+        .as_deref()
+        .map(|dir| stt::Stt::load(dir, args.stt_threads))
+        .transpose()?;
+    let engine = Arc::new(api::Engine::new(model, voices, stt));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
