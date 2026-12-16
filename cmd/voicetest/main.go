@@ -2,7 +2,10 @@
 // reply from the same AI service and voice prompt as a Discord voice turn, and hear it through
 // the voice engine. It never connects to Discord.
 //
-//	go run ./cmd/voicetest              # then open http://127.0.0.1:8891
+//	make voicetest                      # then open http://127.0.0.1:8891
+//	make voicetest ARGS="-engine http://127.0.0.1:8890 -voice me-french"
+//
+// It links the bot's packages, so it needs the Makefile's libdave and Go version settings.
 //
 // It reads config.yaml and .env.local/.env like the bot. Browsers only allow the microphone
 // on localhost or HTTPS: to test a remote machine, run it there and tunnel the port
@@ -55,6 +58,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8891", "address of the test page")
 	botNick := flag.String("bot-nick", "feunboy", "bot nickname for {{.BotNick}} in the voice prompt")
 	voiceName := flag.String("voice", "", "engine voice (default: voice.tts.default_voice)")
+	engineURL := flag.String("engine", "", "voice engine URL (default: voice.tts.endpoint)")
 	flag.Parse()
 
 	if err := godotenv.Load(".env.local"); err != nil {
@@ -75,6 +79,9 @@ func main() {
 		log.Fatal("cannot create the AI service")
 	}
 
+	if *engineURL != "" {
+		cfg.Voice.TTS.Endpoint = *engineURL
+	}
 	engineVoice := cfg.Voice.TTS.DefaultVoice
 	if *voiceName != "" {
 		engineVoice = *voiceName
