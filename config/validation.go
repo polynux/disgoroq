@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/disgoorg/snowflake/v2"
 	"math"
 	"net"
 	"net/url"
@@ -82,6 +83,11 @@ func (c *DiscordConfig) validate() error {
 	for _, guildID := range c.DevGuildIDs {
 		if strings.TrimSpace(guildID) == "" {
 			return fmt.Errorf("discord.dev_guild_ids cannot contain empty values")
+		}
+	}
+	for _, userID := range c.AdminUserIDs {
+		if _, err := snowflake.Parse(strings.TrimSpace(userID)); err != nil {
+			return fmt.Errorf("discord.admin_user_ids: %q is not a Discord user ID", userID)
 		}
 	}
 	return nil

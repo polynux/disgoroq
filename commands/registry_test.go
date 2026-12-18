@@ -17,7 +17,7 @@ func TestNewRegistry(t *testing.T) {
 	// In real tests, we would mock the client
 	var client *bot.Client
 
-	registry, err := NewRegistry(client, true, []string{"123456789012345678"})
+	registry, err := NewRegistry(client, true, []string{"123456789012345678"}, nil)
 	require.NoError(t, err)
 
 	require.NotNil(t, registry)
@@ -32,7 +32,7 @@ func TestNewRegistry(t *testing.T) {
 func TestNewRegistry_ProductionModeDoesNotRequireDevGuilds(t *testing.T) {
 	var client *bot.Client
 
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 	assert.False(t, registry.local)
 	assert.Empty(t, registry.devGuilds)
@@ -41,14 +41,14 @@ func TestNewRegistry_ProductionModeDoesNotRequireDevGuilds(t *testing.T) {
 func TestNewRegistry_InvalidDevGuildID(t *testing.T) {
 	var client *bot.Client
 
-	registry, err := NewRegistry(client, true, []string{"not-a-snowflake"})
+	registry, err := NewRegistry(client, true, []string{"not-a-snowflake"}, nil)
 	require.Error(t, err)
 	assert.Nil(t, registry)
 }
 
 func TestRegistry_AddCommand(t *testing.T) {
 	var client *bot.Client
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 
 	testHandler := func(e *events.ApplicationCommandInteractionCreate) {}
@@ -72,7 +72,7 @@ func TestRegistry_AddCommand(t *testing.T) {
 
 func TestRegistry_AddCommand_Multiple(t *testing.T) {
 	var client *bot.Client
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 
 	handler1 := func(e *events.ApplicationCommandInteractionCreate) {}
@@ -98,7 +98,7 @@ func TestRegistry_AddCommand_Multiple(t *testing.T) {
 
 func TestRegisterAll_PromptCommandSupportsLongInputAndFileUpload(t *testing.T) {
 	var client *bot.Client
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 
 	RegisterAll(registry, nil, nil, config.NewRuntime(&config.Config{
@@ -131,7 +131,7 @@ func TestRegisterAll_PromptCommandSupportsLongInputAndFileUpload(t *testing.T) {
 
 func TestRegisterAll_TriggerCommandRegistered(t *testing.T) {
 	var client *bot.Client
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 
 	RegisterAll(registry, nil, nil, config.NewRuntime(&config.Config{
@@ -152,7 +152,7 @@ func TestRegisterAll_TriggerCommandRegistered(t *testing.T) {
 
 func TestRegisterVoiceCommands_PromptCommandSupportsLongInputAndFileUpload(t *testing.T) {
 	var client *bot.Client
-	registry, err := NewRegistry(client, false, nil)
+	registry, err := NewRegistry(client, false, nil, nil)
 	require.NoError(t, err)
 
 	RegisterVoiceCommands(registry, NewVoiceCommands(nil, nil, client, config.NewRuntime(&config.Config{

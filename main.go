@@ -410,7 +410,7 @@ func main() {
 		logger.Info("Voice chat disabled by configuration")
 	}
 
-	registry, err := commands.NewRegistry(client, local, cfg.Discord.DevGuildIDs)
+	registry, err := commands.NewRegistry(client, local, cfg.Discord.DevGuildIDs, cfg.Discord.AdminUserIDs)
 	if err != nil {
 		logger.Fatal("Invalid command registry configuration", zap.Error(err))
 	}

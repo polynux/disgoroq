@@ -25,6 +25,8 @@ type Config struct {
 type DiscordConfig struct {
 	Token       string   `yaml:"token"`
 	DevGuildIDs []string `yaml:"dev_guild_ids"`
+	// AdminUserIDs may use every command on every server, whatever their permissions there.
+	AdminUserIDs []string `yaml:"admin_user_ids"`
 }
 
 // BotConfig contains bot personality configuration.

@@ -8,6 +8,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
 	"go.uber.org/zap"
 
@@ -20,15 +21,32 @@ type Registry struct {
 	handlers  map[string]func(e *events.ApplicationCommandInteractionCreate)
 	local     bool
 	devGuilds []snowflake.ID
+	// required holds the permission a command asked for; the registry checks it itself.
+	required map[string]discord.Permissions
+	// admins may use every command on every server (discord.admin_user_ids).
+	admins map[snowflake.ID]struct{}
 }
 
-func NewRegistry(client *bot.Client, local bool, devGuildIDs []string) (*Registry, error) {
+// deniedMessage answers a member who may not use a command.
+const deniedMessage = "Tu n'as pas la permission d'utiliser cette commande."
+
+func NewRegistry(client *bot.Client, local bool, devGuildIDs, adminUserIDs []string) (*Registry, error) {
 	registry := &Registry{
 		client:    client,
 		commands:  make([]discord.ApplicationCommandCreate, 0),
 		handlers:  make(map[string]func(e *events.ApplicationCommandInteractionCreate)),
 		local:     local,
 		devGuilds: make([]snowflake.ID, 0, len(devGuildIDs)),
+		required:  make(map[string]discord.Permissions),
+		admins:    make(map[snowflake.ID]struct{}, len(adminUserIDs)),
+	}
+
+	for _, userID := range adminUserIDs {
+		parsed, err := snowflake.Parse(userID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid discord.admin_user_ids entry %q: %w", userID, err)
+		}
+		registry.admins[parsed] = struct{}{}
 	}
 
 	for _, guildID := range devGuildIDs {
@@ -42,18 +60,44 @@ func NewRegistry(client *bot.Client, local bool, devGuildIDs []string) (*Registr
 	return registry, nil
 }
 
+// AddCommand registers cmd. Its DefaultMemberPermissions becomes a check the registry makes
+// when the command is used, and Discord shows the command to everyone: Discord cannot let one
+// user through its own check, and the admins must reach every command on every server.
 func (r *Registry) AddCommand(cmd discord.ApplicationCommandCreate, handler func(e *events.ApplicationCommandInteractionCreate)) {
-	r.commands = append(r.commands, cmd)
 	name := ""
+	var required omit.Omit[*discord.Permissions]
 	switch c := cmd.(type) {
 	case discord.SlashCommandCreate:
-		name = c.Name
+		name, required = c.Name, c.DefaultMemberPermissions
+		c.DefaultMemberPermissions = omit.NewNilPtr[discord.Permissions]()
+		cmd = c
 	case discord.UserCommandCreate:
-		name = c.Name
+		name, required = c.Name, c.DefaultMemberPermissions
+		c.DefaultMemberPermissions = omit.NewNilPtr[discord.Permissions]()
+		cmd = c
 	case discord.MessageCommandCreate:
-		name = c.Name
+		name, required = c.Name, c.DefaultMemberPermissions
+		c.DefaultMemberPermissions = omit.NewNilPtr[discord.Permissions]()
+		cmd = c
 	}
+	if required.OK && required.Value != nil {
+		r.required[name] = *required.Value
+	}
+	r.commands = append(r.commands, cmd)
 	r.handlers[name] = handler
+}
+
+// allowed reports whether a user may run a command: an admin always, anyone else with the
+// permission the command asked for (or Administrator), resolved in the channel.
+func (r *Registry) allowed(command string, userID snowflake.ID, permissions discord.Permissions) bool {
+	if _, ok := r.admins[userID]; ok {
+		return true
+	}
+	required, ok := r.required[command]
+	if !ok {
+		return true
+	}
+	return permissions.Has(required) || permissions.Has(discord.PermissionAdministrator)
 }
 
 func (r *Registry) Register(ctx stdcontext.Context) error {
@@ -89,6 +133,24 @@ func (r *Registry) Register(ctx stdcontext.Context) error {
 
 func (r *Registry) HandleCommand(e *events.ApplicationCommandInteractionCreate) {
 	data := e.SlashCommandInteractionData()
+
+	// Outside a server there is no member, so no permissions: only an admin passes a check.
+	var permissions discord.Permissions
+	if member := e.Member(); member != nil {
+		permissions = member.Permissions
+	}
+	if !r.allowed(data.CommandName(), e.User().ID, permissions) {
+		logger.Info("Command refused: missing permission",
+			zap.String("command", data.CommandName()),
+			zap.String("user_id", e.User().ID.String()))
+		if err := e.CreateMessage(discord.MessageCreate{
+			Content: deniedMessage,
+			Flags:   discord.MessageFlagEphemeral,
+		}); err != nil {
+			logger.Error("Failed to refuse a command", zap.Error(err))
+		}
+		return
+	}
 
 	handler, ok := r.handlers[data.CommandName()]
 	if !ok {

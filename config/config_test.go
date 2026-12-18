@@ -1115,6 +1115,17 @@ func TestVotesConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestAdminUserIDsMustBeDiscordIDs(t *testing.T) {
+	discord := DiscordConfig{Token: "t", AdminUserIDs: []string{"1526606275935338648"}}
+	if err := discord.validate(); err != nil {
+		t.Fatalf("valid admin ID refused: %v", err)
+	}
+	discord.AdminUserIDs = []string{"moi"}
+	if err := discord.validate(); err == nil || !strings.Contains(err.Error(), "discord.admin_user_ids") {
+		t.Fatalf("validate() error = %v, want a discord.admin_user_ids error", err)
+	}
+}
+
 func TestTTSTemperatureDefaultAndRange(t *testing.T) {
 	if got := DefaultConfig().Voice.TTS.Temperature; got != DefaultTTSTemperature {
 		t.Fatalf("default voice.tts.temperature = %v, want %v", got, DefaultTTSTemperature)

@@ -25,6 +25,8 @@ import (
 	"polynux/disgoroq/voice"
 )
 
+// defaultMemberPermissions is the permission the commands require. The registry checks it
+// when a command is used, so that discord.admin_user_ids pass everywhere (see AddCommand).
 var defaultMemberPermissions = discord.PermissionManageMessages
 
 var configRuntime *config.Runtime
