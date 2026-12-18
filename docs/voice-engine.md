@@ -222,3 +222,26 @@ CC BY 4.0, trained on 9,500 h including conversations), CTC head exported to ONN
 - Deployed on msi (2026-12-16): `voice-engine-gpu` from the registry's `:cuda` image, Luciole's
   GGUF copied from Ollama's blob into `voice-engine/llm-models/`, the bot's `ai.ollama.url` on
   the engine (embeddings stay on Ollama), voice turned on with `me-french`.
+
+## Speech temperature (2026-12-18)
+
+The voice sounded robotic in Discord. Pocket TTS draws each speech frame from noise whose variance
+is the temperature, and the vendored configs leave it at the model's 0.3. Pitch variation of the
+four bench sentences with `me-french` (librosa pYIN, 5th to 95th percentile), against the clip the
+voice was cloned from:
+
+| Model | Temperature | Pitch range | Pitch spread (std) |
+|---|---|---|---|
+| french (6 layers) | 0.3 | 3.9 semitones | 1.46 |
+| french | 0.6 | 7.0 | 2.36 |
+| french | 0.9 | 5.4 | 2.11 |
+| french_24l | 0.3 | 3.8 | 1.36 |
+| french_24l | 0.6 | 5.7 | 1.94 |
+| french_24l | 0.9 | 6.3 | 2.27 |
+| the real clip (`ref.wav`) | | 7.6 | 2.62 |
+
+At 0.3 the speech uses half the melody of a real voice. LINAGORA's transcripts of the samples
+are as good at 0.6 as at 0.3; at 0.9 a few more words slur. The 24-layer model adds no melody,
+needs its own voice files (a voice state belongs to one model), and runs at 1.7x real time on
+this PC's CPU against 5.3x for the 6-layer one. `VOICE_ENGINE_TTS_TEMPERATURE` (`--tts-temperature`)
+sets it, from 0 to 2.

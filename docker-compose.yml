@@ -9,6 +9,9 @@ x-voice-engine: &voice-engine
     # A <name> of voice-engine/voices/<name>.safetensors (readable by uid 10001); empty takes
     # the first voice by name
     - VOICE_ENGINE_DEFAULT_VOICE=${VOICE_ENGINE_DEFAULT_VOICE:-}
+    # How lively the speech is, 0 to 2 (the model's 0.3 when empty: flat, half the pitch range
+    # of a real voice; 0.6 comes close to it)
+    - VOICE_ENGINE_TTS_TEMPERATURE=${VOICE_ENGINE_TTS_TEMPERATURE:-}
     # Speech to text: `make stt-model` exports it to voice-engine/stt-models/; an empty value
     # leaves it off
     - VOICE_ENGINE_STT_DIR=${VOICE_ENGINE_STT_DIR-/stt/linagora-ctc}

@@ -75,6 +75,11 @@ struct ModelArgs {
     /// Pocket TTS language model, one of the vendored configs.
     #[arg(long, env = "VOICE_ENGINE_LANGUAGE", default_value = "french")]
     language: String,
+    /// Variance of the noise each speech frame is drawn from, 0 to 2: higher sounds livelier,
+    /// lower flatter. The model's own default when not set (or empty).
+    #[arg(long, env = "VOICE_ENGINE_TTS_TEMPERATURE", value_parser = optional_temperature,
+          default_value = "", hide_default_value = true)]
+    tts_temperature: OptionalTemperature,
 }
 
 #[derive(Args)]
@@ -153,9 +158,32 @@ fn optional_path(value: &str) -> Result<OptionalPath, std::convert::Infallible> 
     ))
 }
 
+/// A TTS temperature, or none for the model's default; Compose passes `${VAR:-}` as "".
+#[derive(Clone, Copy)]
+struct OptionalTemperature(Option<f32>);
+
+fn optional_temperature(value: &str) -> Result<OptionalTemperature, String> {
+    if value.is_empty() {
+        return Ok(OptionalTemperature(None));
+    }
+    match value.parse::<f32>() {
+        Ok(t) if (0.0..=2.0).contains(&t) => Ok(OptionalTemperature(Some(t))),
+        _ => Err(format!("{value:?} is not a number from 0 to 2")),
+    }
+}
+
 fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
     let (config, origin) = Config::load(Some(&args.language), None)?;
-    TtsModel::load(config, origin, &LoadOptions::default())
+    let options = LoadOptions {
+        temperature: args.tts_temperature.0,
+        ..LoadOptions::default()
+    };
+    log::info!(
+        "Pocket TTS {}, temperature {}",
+        args.language,
+        options.temperature.unwrap_or(config.default_temperature)
+    );
+    TtsModel::load(config, origin, &options)
 }
 
 fn serve(args: ServeArgs) -> Result<()> {
@@ -269,6 +297,17 @@ mod tests {
         let argv = ["voice-engine", "serve", "--voices-dir", "v", "--llm-ctx"];
         assert!(Cli::try_parse_from(argv.iter().chain(&["1"])).is_err());
         assert!(Cli::try_parse_from(argv.iter().chain(&["1024"])).is_ok());
+    }
+
+    #[test]
+    fn the_tts_temperature_is_optional_and_bounded() {
+        assert_eq!(serve_args(&[]).model.tts_temperature.0, None);
+        assert_eq!(serve_args(&["--tts-temperature", ""]).model.tts_temperature.0, None);
+        assert_eq!(serve_args(&["--tts-temperature", "0.7"]).model.tts_temperature.0, Some(0.7));
+        let argv = ["voice-engine", "serve", "--voices-dir", "v", "--tts-temperature"];
+        for bad in ["-0.1", "2.5", "NaN", "chaud"] {
+            assert!(Cli::try_parse_from(argv.iter().chain(&[bad])).is_err(), "{bad}");
+        }
     }
 
     #[test]
