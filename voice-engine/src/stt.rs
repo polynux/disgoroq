@@ -16,6 +16,9 @@ pub const SAMPLE_RATE: usize = 16_000;
 pub const PARTIAL_EVERY: Duration = Duration::from_millis(400);
 /// An utterance is cut there: longer audio makes every partial slower.
 pub const MAX_UTTERANCE: Duration = Duration::from_secs(30);
+/// One 25 ms feature frame. Shorter audio gives the model an empty input, on which ONNX Runtime
+/// throws an exception that aborts the whole process.
+const MIN_SAMPLES: usize = SAMPLE_RATE / 40;
 
 pub struct Stt {
     recognizer: OfflineRecognizer,
@@ -53,7 +56,7 @@ impl Stt {
 
     /// Transcribes mono samples at `SAMPLE_RATE`, in [-1, 1].
     pub fn transcribe(&self, samples: &[f32]) -> String {
-        if samples.is_empty() {
+        if samples.len() < MIN_SAMPLES {
             return String::new();
         }
         let stream = self.recognizer.create_stream();
@@ -181,5 +184,28 @@ mod tests {
         assert_eq!(utterance.take(), vec![-1.0]);
         utterance.push_pcm(&[0x40]);
         assert_eq!(utterance.finish(), vec![0.5]);
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    // A request of a few samples aborted the whole engine (ONNX Runtime throws on an input of
+    // no frames, and the exception ends the process). Needs the model: VOICE_ENGINE_STT_DIR.
+    #[test]
+    fn audio_too_short_for_a_frame_gives_no_text() {
+        let Some(dir) = std::env::var_os("VOICE_ENGINE_STT_DIR") else {
+            eprintln!("skipped: set VOICE_ENGINE_STT_DIR");
+            return;
+        };
+        let stt = Stt::load(Path::new(&dir), 1).unwrap();
+        for len in [1, 100, MIN_SAMPLES - 1] {
+            assert_eq!(stt.transcribe(&vec![0.0; len]), "", "{len} samples");
+        }
+        // From one frame on, the model runs (and may hear a word in silence): it must not abort.
+        for len in [MIN_SAMPLES, MIN_SAMPLES + 1, 640, 800, 1600] {
+            stt.transcribe(&vec![0.0; len]);
+        }
     }
 }
