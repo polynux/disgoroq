@@ -4,7 +4,7 @@
 
 use crate::config::{Config, FlowType, Origin};
 use crate::defaults;
-use crate::rng::NoiseRng;
+use crate::rng::{NoiseRng, Temperature};
 use crate::text::{TextOptions, prepare_text_prompt, split_into_best_sentences};
 use crate::tokenizer::{SharedTokenizer, Tokenizer};
 use crate::weights::{SafetensorsFile, WeightFiles};
@@ -40,7 +40,7 @@ pub fn voice_cloning_unsupported() -> String {
 /// What `load_model` takes besides the config.
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
-    pub temperature: Option<f32>,
+    pub temperature: Option<Temperature>,
     pub sampler_decode_steps: usize,
     pub noise_clamp: Option<f32>,
     /// The config's `default_eos_threshold` when `None`.
@@ -54,6 +54,27 @@ impl Default for LoadOptions {
             sampler_decode_steps: defaults::DEFAULT_SAMPLER_DECODE_STEPS,
             noise_clamp: None,
             eos_threshold: None,
+        }
+    }
+}
+
+/// How one text is spoken.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeechOptions {
+    /// Longest chunk the text is split into, in tokens.
+    pub max_tokens: usize,
+    /// Frames generated after the end of speech; the model's guess when `None`.
+    pub frames_after_eos: Option<usize>,
+    /// The model's default temperature when `None`.
+    pub temperature: Option<Temperature>,
+}
+
+impl Default for SpeechOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: defaults::MAX_TOKEN_PER_CHUNK,
+            frames_after_eos: None,
+            temperature: None,
         }
     }
 }
@@ -126,6 +147,8 @@ pub struct TtsModel<Q: CpuBackend> {
     text_options: TextOptions,
     has_voice_cloning: bool,
     rng: Mutex<NoiseRng>,
+    /// Used when a generation is given none.
+    pub default_temperature: Temperature,
     num_layers: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -206,14 +229,18 @@ impl<Q: CpuBackend> TtsModel<Q> {
         };
         drop(weights);
 
-        let temperature = options.temperature.unwrap_or(config.default_temperature);
+        let default_temperature = match options.temperature {
+            Some(temperature) => temperature,
+            None => Temperature::new(config.default_temperature).map_err(anyhow::Error::msg)?,
+        };
         let transformer = &config.flow_lm.transformer;
         Ok(Self {
             num_layers: transformer.num_layers,
             num_kv_heads: transformer.num_kv_heads(),
             head_dim: transformer.head_dim(),
             text_options: TextOptions::from_config(&config),
-            rng: Mutex::new(NoiseRng::new(temperature, options.noise_clamp)?),
+            rng: Mutex::new(NoiseRng::new(options.noise_clamp)),
+            default_temperature,
             config,
             origin,
             model,
@@ -376,12 +403,17 @@ impl<Q: CpuBackend> TtsModel<Q> {
         &self,
         voice: &VoiceState<Q>,
         text_to_generate: &str,
-        max_tokens: usize,
-        frames_after_eos: Option<usize>,
+        options: SpeechOptions,
         stop: &AtomicBool,
         on_chunk: &mut (dyn FnMut(&[f32]) -> Result<()> + Send),
     ) -> Result<()> {
+        let SpeechOptions {
+            max_tokens,
+            frames_after_eos,
+            temperature,
+        } = options;
         let frames_after_eos = frames_after_eos.or(self.config.model_recommended_frames_after_eos);
+        let temperature = temperature.unwrap_or(self.default_temperature);
         // This is a very simplistic way of handling long texts, as in the Python package.
         let chunks = split_into_best_sentences(
             self.tokenizer.as_ref(),
@@ -395,7 +427,7 @@ impl<Q: CpuBackend> TtsModel<Q> {
             }
             let (text, frames_after_eos_guess) = prepare_text_prompt(&chunk, &self.text_options)?;
             let frames = frames_after_eos.unwrap_or(frames_after_eos_guess + 2);
-            self.generate_short_text(voice, &text, frames, stop, on_chunk)?;
+            self.generate_short_text(voice, &text, frames, temperature, stop, on_chunk)?;
         }
         Ok(())
     }
@@ -405,6 +437,7 @@ impl<Q: CpuBackend> TtsModel<Q> {
         voice: &VoiceState<Q>,
         text: &str,
         frames_after_eos: usize,
+        temperature: Temperature,
         stop: &AtomicBool,
         on_chunk: &mut (dyn FnMut(&[f32]) -> Result<()> + Send),
     ) -> Result<()> {
@@ -432,6 +465,7 @@ impl<Q: CpuBackend> TtsModel<Q> {
                 &mut state,
                 max_gen_len,
                 frames_after_eos,
+                temperature,
                 &latent_tx,
                 stop,
             );
@@ -459,6 +493,7 @@ impl<Q: CpuBackend> TtsModel<Q> {
         state: &mut TTSState<Q>,
         max_gen_len: usize,
         frames_after_eos: usize,
+        temperature: Temperature,
         latent_tx: &std::sync::mpsc::Sender<Option<Tensor<Q::T, Q::B>>>,
         stop: &AtomicBool,
     ) -> Result<()> {
@@ -478,7 +513,8 @@ impl<Q: CpuBackend> TtsModel<Q> {
             };
             let (latent, is_eos) = {
                 let mut rng = self.rng.lock().unwrap_or_else(|e| e.into_inner());
-                self.model.generate_step(state, input, &mut *rng)?
+                self.model
+                    .generate_step(state, input, &mut rng.at(temperature))?
             };
             if is_eos && eos_step.is_none() && generation_step >= MIN_FRAMES_BEFORE_EOS {
                 eos_step = Some(generation_step);

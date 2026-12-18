@@ -18,11 +18,11 @@
 //!   audio). The socket then takes the next utterance.
 
 use crate::Backend;
-use crate::defaults::MAX_TOKEN_PER_CHUNK;
 use crate::llm::{DoneReason, GenerateRequest, Llm, Sampling};
 use crate::loudness::{Limiter, gain_for, speech_level_db};
-use crate::model::{TtsModel, VoiceState};
+use crate::model::{SpeechOptions, TtsModel, VoiceState};
 use crate::pcm::f32_to_s16le;
+use crate::rng::Temperature;
 use crate::stt::{Stt, Utterance};
 use crate::voices::{VoiceDir, Voices};
 use axum::body::{Body, Bytes};
@@ -64,8 +64,7 @@ pub fn calibrate(
     model.generate_audio_stream(
         &state,
         CALIBRATION_TEXT,
-        MAX_TOKEN_PER_CHUNK,
-        None,
+        SpeechOptions::default(),
         &AtomicBool::new(false),
         &mut |pcm: &[f32]| {
             samples.extend_from_slice(pcm);
@@ -200,6 +199,9 @@ struct TtsRequest {
     text: String,
     #[serde(default)]
     voice: Option<String>,
+    /// From 0 to 2; the engine's `--tts-temperature` when not given.
+    #[serde(default)]
+    temperature: Option<Temperature>,
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
@@ -514,8 +516,10 @@ async fn tts(
         let result = engine.model.generate_audio_stream(
             &voice.state,
             &text,
-            MAX_TOKEN_PER_CHUNK,
-            None,
+            SpeechOptions {
+                temperature: request.temperature,
+                ..SpeechOptions::default()
+            },
             &stop,
             &mut on_chunk,
         );
@@ -629,6 +633,10 @@ mod tests {
             ),
             (serde_json::json!({"voice": "estelle"}), "text"),
             (serde_json::json!({"text": "%%"}), "nothing to say"),
+            (
+                serde_json::json!({"text": "salut", "temperature": 2.5}),
+                "temperature",
+            ),
         ] {
             let response = post(&url, body.clone()).await;
             assert_eq!(response.status(), 400, "{body}");
@@ -638,6 +646,30 @@ mod tests {
                 "{body}: {error}"
             );
         }
+    }
+
+    // The bot sends its temperature with each request, so it changes without a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_request_speaks_at_its_own_temperature() {
+        if !enabled() {
+            eprintln!("skipped: set VOICE_ENGINE_MODEL_TESTS=1");
+            return;
+        }
+        let url = start().await;
+        let speak = |temperature: f32| {
+            let url = url.clone();
+            async move {
+                let body =
+                    serde_json::json!({"text": "On se voit ce soir ?", "temperature": temperature});
+                let response = post(&url, body).await;
+                assert_eq!(response.status(), 200);
+                response.bytes().await.unwrap()
+            }
+        };
+        // Without noise the speech is the same every time, though the generator moved on.
+        let flat = speak(0.0).await;
+        assert_eq!(flat, speak(0.0).await);
+        assert_ne!(flat, speak(1.0).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]

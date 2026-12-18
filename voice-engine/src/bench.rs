@@ -2,8 +2,7 @@
 //! sentences, so that runs on the same machine can be compared.
 
 use crate::Backend;
-use crate::defaults::MAX_TOKEN_PER_CHUNK;
-use crate::model::{TtsModel, VoiceState};
+use crate::model::{SpeechOptions, TtsModel, VoiceState};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -51,8 +50,7 @@ pub fn measure(
     model.generate_audio_stream(
         voice,
         &text,
-        MAX_TOKEN_PER_CHUNK,
-        None,
+        SpeechOptions::default(),
         &AtomicBool::new(false),
         &mut on_chunk,
     )?;
