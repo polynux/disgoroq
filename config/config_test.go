@@ -1120,6 +1120,11 @@ func TestAdminUserIDsMustBeDiscordIDs(t *testing.T) {
 	if err := discord.validate(); err != nil {
 		t.Fatalf("valid admin ID refused: %v", err)
 	}
+	// The registry parses the ID as written: a space would stop the bot at start.
+	discord.AdminUserIDs = []string{" 1526606275935338648"}
+	if err := discord.validate(); err == nil {
+		t.Fatal("an ID with a space passed validation")
+	}
 	discord.AdminUserIDs = []string{"moi"}
 	if err := discord.validate(); err == nil || !strings.Contains(err.Error(), "discord.admin_user_ids") {
 		t.Fatalf("validate() error = %v, want a discord.admin_user_ids error", err)

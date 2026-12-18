@@ -666,10 +666,22 @@ mod tests {
                 response.bytes().await.unwrap()
             }
         };
-        // Without noise the speech is the same every time, though the generator moved on.
+        // Without noise the speech is the same every time, though the generator moved on (up to
+        // a rounding step or two: the CPU decoder does not add in a fixed order).
+        let same = |a: &[u8], b: &[u8]| {
+            let samples = |pcm: &[u8]| -> Vec<i16> {
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| i16::from_le_bytes(b))
+                    .collect()
+            };
+            let (a, b) = (samples(a), samples(b));
+            a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 2)
+        };
         let flat = speak(0.0).await;
-        assert_eq!(flat, speak(0.0).await);
-        assert_ne!(flat, speak(1.0).await);
+        assert!(same(&flat, &speak(0.0).await));
+        assert!(!same(&flat, &speak(1.0).await));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -86,7 +86,7 @@ func (c *DiscordConfig) validate() error {
 		}
 	}
 	for _, userID := range c.AdminUserIDs {
-		if _, err := snowflake.Parse(strings.TrimSpace(userID)); err != nil {
+		if _, err := snowflake.Parse(userID); err != nil {
 			return fmt.Errorf("discord.admin_user_ids: %q is not a Discord user ID", userID)
 		}
 	}

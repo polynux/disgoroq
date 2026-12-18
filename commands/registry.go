@@ -132,7 +132,7 @@ func (r *Registry) Register(ctx stdcontext.Context) error {
 }
 
 func (r *Registry) HandleCommand(e *events.ApplicationCommandInteractionCreate) {
-	data := e.SlashCommandInteractionData()
+	data := e.Data
 
 	// Outside a server there is no member, so no permissions: only an admin passes a check.
 	var permissions discord.Permissions
