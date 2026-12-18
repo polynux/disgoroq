@@ -45,12 +45,16 @@ func TestOrchestratorResolveSpeakerID(t *testing.T) {
 // recordingTTS records what would be said. Its stream fails to start, or with streams set, it
 // starts and then playback fails for want of a Discord voice connection.
 type recordingTTS struct {
-	texts   []string
-	streams bool
+	texts        []string
+	temperatures []float64
+	streams      bool
 }
 
 func (r *recordingTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error) {
 	r.texts = append(r.texts, req.Text)
+	if req.Temperature != nil {
+		r.temperatures = append(r.temperatures, *req.Temperature)
+	}
 	if r.streams {
 		chunks := make(chan StreamChunk, 1)
 		chunks <- StreamChunk{Data: make([]byte, 960), SampleRate: 24000}
@@ -76,14 +80,16 @@ func (r *recordingRest) CreateMessage(channelID snowflake.ID, message discord.Me
 }
 
 func orchestratorInVoice(tts TTSClient, posted *recordingRest) *Orchestrator {
-	cfg := config.DefaultConfig().Voice
+	full := config.DefaultConfig()
+	cfg := full.Voice
 	// Text on, so that a test sees whether speaking posts the reply.
 	cfg.TTS.AlwaysSendText, cfg.TTS.FallbackToText = true, true
 	o := &Orchestrator{
-		manager:   NewManager(&bot.Client{Rest: posted}, cfg),
-		ttsClient: tts,
-		config:    cfg,
-		sessions:  map[string]*VoiceConversation{},
+		manager:       NewManager(&bot.Client{Rest: posted}, cfg),
+		ttsClient:     tts,
+		configRuntime: config.NewRuntime(full),
+		config:        cfg,
+		sessions:      map[string]*VoiceConversation{},
 	}
 	o.manager.sessions["g1"] = &VoiceSession{GuildID: "g1", ChannelID: "222", TextChannelID: "111"}
 	o.sessions["g1"] = &VoiceConversation{GuildID: "g1", TextChannelID: "111", StateManager: NewVoiceStateManager(0)}
@@ -100,6 +106,21 @@ func TestSpeakReplySpeaksTypedRepliesOfTheVoiceSession(t *testing.T) {
 	o.SpeakReply(context.Background(), "g1", "111", "https://tenor.com/seulement-un-gif")
 	assert.Equal(t, []string{"grave", "dans le vocal"}, tts.texts)
 	assert.Empty(t, posted.posted, "the typed reply is already in the channel")
+}
+
+// The web admin stores a new config: the next reply speaks at its temperature, no restart.
+func TestSpeechFollowsTheLiveTemperature(t *testing.T) {
+	tts := &recordingTTS{streams: true}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	o.SpeakReply(context.Background(), "g1", "111", "avant")
+
+	changed := *o.configRuntime.Current()
+	changed.Voice.TTS.Temperature = 0.9
+	o.configRuntime.Store(&changed)
+	o.SpeakReply(context.Background(), "g1", "111", "après")
+
+	assert.Equal(t, []float64{config.DefaultTTSTemperature, 0.9}, tts.temperatures)
+	assert.True(t, config.IsHotApply("voice.tts.temperature"))
 }
 
 // Speech that fails at either step: the typed reply posts nothing, the voice reply posts its

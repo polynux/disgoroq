@@ -243,5 +243,9 @@ voice was cloned from:
 At 0.3 the speech uses half the melody of a real voice. LINAGORA's transcripts of the samples
 are as good at 0.6 as at 0.3; at 0.9 a few more words slur. The 24-layer model adds no melody,
 needs its own voice files (a voice state belongs to one model), and runs at 1.7x real time on
-this PC's CPU against 5.3x for the 6-layer one. `VOICE_ENGINE_TTS_TEMPERATURE` (`--tts-temperature`)
-sets it, from 0 to 2.
+this PC's CPU against 5.3x for the 6-layer one.
+
+The bot sends `voice.tts.temperature` (default 0.6, from 0 to 2) with each `/v1/tts` request, so a
+change in the web admin applies to the next reply, with no restart of the bot or the engine.
+`VOICE_ENGINE_TTS_TEMPERATURE` (`--tts-temperature`) is only the engine's default for requests
+without one, such as `cmd/voicetest`.

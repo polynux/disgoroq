@@ -472,10 +472,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
-	req := &TTSRequest{
-		Text:    ttsText,
-		VoiceID: o.config.TTS.DefaultVoice,
-	}
+	req := o.ttsRequest(ttsText)
 
 	// Use a fresh context with timeout for TTS
 	ttsCtx, ttsCancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -517,10 +514,7 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
-	req := &TTSRequest{
-		Text:    ttsText,
-		VoiceID: o.config.TTS.DefaultVoice,
-	}
+	req := o.ttsRequest(ttsText)
 
 	// Use a fresh context with timeout for TTS
 	ttsCtx, ttsCancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -979,6 +973,17 @@ func (o *Orchestrator) sendTTSFallback(guildID, text string) {
 		logger.Warn("Failed to send TTS text fallback",
 			zap.String("guild_id", guildID),
 			zap.Error(err))
+	}
+}
+
+// ttsRequest asks for ttsText in the configured voice, at the temperature of the current
+// config, which the web admin changes live.
+func (o *Orchestrator) ttsRequest(ttsText string) *TTSRequest {
+	temperature := o.configRuntime.Current().Voice.TTS.Temperature
+	return &TTSRequest{
+		Text:        ttsText,
+		VoiceID:     o.config.TTS.DefaultVoice,
+		Temperature: &temperature,
 	}
 }
 

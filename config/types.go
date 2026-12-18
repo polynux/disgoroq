@@ -384,6 +384,7 @@ func DefaultConfig() *Config {
 				StaticMode:     false,
 				MaxTextLength:  500,
 				FallbackToText: true,
+				Temperature:    DefaultTTSTemperature,
 			},
 			STT: STTConfig{
 				Endpoint:  "http://127.0.0.1:8890",

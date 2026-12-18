@@ -23,6 +23,9 @@ type TTSConfig struct {
 	MaxTextLength  int    `yaml:"max_text_length"`  // Maximum text length per TTS request
 	FallbackToText bool   `yaml:"fallback_to_text"` // Send text message if TTS fails
 	AlwaysSendText bool   `yaml:"always_send_text"` // Always send text response in chat (in addition to TTS)
+	// Temperature is how lively the voice sounds, from 0 (flat) to 2; sent with each request,
+	// so a change applies without a restart. 0.3 sounds robotic, 0.6 close to a real voice.
+	Temperature float64 `yaml:"temperature"`
 }
 
 // STTConfig configures speech to text through the voice engine (voice-engine/).
@@ -46,6 +49,12 @@ type AudioConfig struct {
 	StreamBufferSize int `yaml:"stream_buffer_size"` // Pre-buffer size for streaming (ms)
 }
 
+// DefaultTTSTemperature comes close to the pitch range of a real voice (docs/voice-engine.md).
+const DefaultTTSTemperature = 0.6
+
+// MaxTTSTemperature is the highest the voice engine accepts.
+const MaxTTSTemperature = 2.0
+
 // GetVoiceConfigDefaults returns the default voice configuration.
 func GetVoiceConfigDefaults() VoiceConfig {
 	return VoiceConfig{
@@ -57,6 +66,7 @@ func GetVoiceConfigDefaults() VoiceConfig {
 			StaticMode:     false,
 			MaxTextLength:  500,
 			FallbackToText: true,
+			Temperature:    DefaultTTSTemperature,
 		},
 		STT: STTConfig{
 			Endpoint:  "http://127.0.0.1:8890",

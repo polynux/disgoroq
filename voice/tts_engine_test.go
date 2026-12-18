@@ -61,6 +61,29 @@ func TestEngineClientStreamsWholeSamplesInOrder(t *testing.T) {
 	assert.Equal(t, map[string]any{"text": "salut", "voice": "me-french"}, captured)
 }
 
+// The temperature travels with the request; without one the engine keeps its own default.
+func TestEngineClientSendsTheTemperature(t *testing.T) {
+	var captured map[string]any
+	server := fakeEngine(t, "24000", [][]byte{{0, 0}}, &captured)
+	client := newTestEngineClient(server.URL, "")
+
+	lively := 0.6
+	_, err := client.Generate(context.Background(), &TTSRequest{Text: "salut", Temperature: &lively})
+	require.NoError(t, err)
+	assert.Equal(t, 0.6, captured["temperature"])
+
+	flat := 0.0
+	captured = nil
+	_, err = client.Generate(context.Background(), &TTSRequest{Text: "salut", Temperature: &flat})
+	require.NoError(t, err)
+	assert.Equal(t, 0.0, captured["temperature"], "0 is a temperature, not a missing one")
+
+	captured = nil
+	_, err = client.Generate(context.Background(), &TTSRequest{Text: "salut"})
+	require.NoError(t, err)
+	assert.NotContains(t, captured, "temperature")
+}
+
 func TestEngineClientVoiceChoice(t *testing.T) {
 	var captured map[string]any
 	server := fakeEngine(t, "24000", [][]byte{{0, 0}}, &captured)

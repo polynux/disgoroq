@@ -43,6 +43,7 @@ var HotApplyFields = map[string]struct{}{
 	"bot.default_prompt":                   {},
 	"bot.trigger_words":                    {},
 	"voice.voice_system_prompt":            {},
+	"voice.tts.temperature":                {},
 	"votes.enabled":                        {},
 	"votes.probability":                    {},
 	"votes.good_emoji":                     {},

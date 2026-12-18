@@ -98,6 +98,10 @@ type TTSRequest struct {
 
 	// VoiceID names one of the engine's voices; empty means the configured default.
 	VoiceID string `json:"voice_id,omitempty"`
+
+	// Temperature is how lively the voice sounds (voice.tts.temperature); nil leaves the
+	// engine's default.
+	Temperature *float64 `json:"temperature,omitempty"`
 }
 
 // VoiceSession represents an active voice session in a guild.

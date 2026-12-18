@@ -568,6 +568,9 @@ func (c *VoiceConfig) validate() error {
 	if c.TTS.TimeoutMs <= 0 {
 		return fmt.Errorf("voice.tts.timeout_ms must be positive")
 	}
+	if !(c.TTS.Temperature >= 0 && c.TTS.Temperature <= MaxTTSTemperature) {
+		return fmt.Errorf("voice.tts.temperature must be from 0 to %v", MaxTTSTemperature)
+	}
 	if c.Audio.SampleRate <= 0 {
 		return fmt.Errorf("voice.audio.sample_rate must be positive")
 	}

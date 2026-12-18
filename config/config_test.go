@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1111,6 +1112,30 @@ func TestVotesConfigDefaultsAndValidation(t *testing.T) {
 	cfg.Votes.Probability = 1.1
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "votes.probability") {
 		t.Fatalf("Validate() error = %v, want votes.probability range error", err)
+	}
+}
+
+func TestTTSTemperatureDefaultAndRange(t *testing.T) {
+	if got := DefaultConfig().Voice.TTS.Temperature; got != DefaultTTSTemperature {
+		t.Fatalf("default voice.tts.temperature = %v, want %v", got, DefaultTTSTemperature)
+	}
+	if got := GetVoiceConfigDefaults().TTS.Temperature; got != DefaultTTSTemperature {
+		t.Fatalf("GetVoiceConfigDefaults temperature = %v, want %v", got, DefaultTTSTemperature)
+	}
+	for _, tc := range []struct {
+		value float64
+		ok    bool
+	}{{0, true}, {0.6, true}, {2, true}, {-0.1, false}, {2.1, false}, {math.NaN(), false}} {
+		cfg := DefaultConfig()
+		cfg.Voice.Enabled = true
+		cfg.Voice.TTS.Temperature = tc.value
+		err := cfg.Voice.validate()
+		if tc.ok && err != nil {
+			t.Errorf("temperature %v: unexpected error %v", tc.value, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "voice.tts.temperature")) {
+			t.Errorf("temperature %v: error = %v, want a voice.tts.temperature range error", tc.value, err)
+		}
 	}
 }
 

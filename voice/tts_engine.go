@@ -41,8 +41,9 @@ type EngineTTSConfig struct {
 }
 
 type engineTTSRequest struct {
-	Text  string `json:"text"`
-	Voice string `json:"voice,omitempty"`
+	Text        string   `json:"text"`
+	Voice       string   `json:"voice,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
 }
 
 type engineError struct {
@@ -67,7 +68,7 @@ func (c *EngineTTSClient) open(ctx context.Context, req *TTSRequest) (*http.Resp
 	if voice == "" {
 		voice = c.defaultVoice
 	}
-	body, err := json.Marshal(engineTTSRequest{Text: req.Text, Voice: voice})
+	body, err := json.Marshal(engineTTSRequest{Text: req.Text, Voice: voice, Temperature: req.Temperature})
 	if err != nil {
 		return nil, fmt.Errorf("encode TTS request: %w", err)
 	}
