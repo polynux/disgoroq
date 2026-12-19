@@ -95,7 +95,7 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 
 // BeginJoin registers a join of channelID, so that a LeaveVoice from now on cancels it
 // (ErrJoinCancelled), and returns the function that performs it, which the caller must run.
-// A join already under way for the guild gives ErrAlreadyConnected.
+// Already in voice in the guild, or joining, gives ErrAlreadyConnected: leave first.
 //
 // Registering is quick and the join is not, so that a gateway event handler can register the
 // join and then run it on a goroutine of its own: the join waits for Discord's voice events,
@@ -116,15 +116,8 @@ func (m *Manager) BeginJoin(ctx context.Context, guildID, channelID, textChannel
 	if m.joining[guildID] != nil {
 		return nil, ErrAlreadyConnected
 	}
-	if session, exists := m.sessions[guildID]; exists {
-		if session.ChannelID == channelID {
-			return nil, ErrAlreadyConnected
-		}
-		logger.Info("Leaving current voice channel before joining new one",
-			zap.String("guild_id", guildID),
-			zap.String("old_channel", session.ChannelID),
-			zap.String("new_channel", channelID))
-		_ = m.leaveVoiceLocked(ctx, guildID)
+	if _, exists := m.sessions[guildID]; exists {
+		return nil, ErrAlreadyConnected
 	}
 	joinCtx, cancelJoin := context.WithCancelCause(ctx)
 	pending := &pendingJoin{channelID: channelID, cancel: cancelJoin}
