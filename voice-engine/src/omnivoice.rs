@@ -134,6 +134,7 @@ impl Omni {
         let mut running = self.running.lock().await;
         let result = self.ready(&mut running, name).await;
         self.drop_if_stalled(&mut running, &result);
+        self.alive.store(running.is_some(), Ordering::Relaxed);
         result.map(|_| ())
     }
 
@@ -213,6 +214,8 @@ impl Omni {
         }
         let gain = self.register(name).await?;
         server.gains.insert(name.to_string(), gain);
+        // The idle time counts from a voice ready to speak, not from the start of loading it.
+        self.touch();
         Ok(gain)
     }
 
@@ -347,6 +350,7 @@ impl Omni {
         let result = async {
             let gain = self.ready(&mut running, name).await?;
             let mut limiter = Limiter::new(gain, SAMPLE_RATE);
+            let mut spoke = false;
             for (i, piece) in pieces(text).iter().enumerate() {
                 let steps = if i == 0 {
                     self.config.first_steps
@@ -369,12 +373,20 @@ impl Omni {
                     released.as_mut().enable();
                     if self.releasing.load(Ordering::SeqCst) {
                         log::info!("Voices released, OmniVoice reply stopped");
-                        return Ok(());
+                        // A reply cut before any audio fails, so that the bot falls back to text.
+                        return if spoke {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("the voices were released"))
+                        };
                     }
                     tokio::select! {
-                        sent = tx.send(chunk) => if sent.is_err() {
-                            log::info!("Client left, OmniVoice reply stopped");
-                            return Ok(());
+                        sent = tx.send(chunk) => {
+                            if sent.is_err() {
+                                log::info!("Client left, OmniVoice reply stopped");
+                                return Ok(());
+                            }
+                            spoke = true;
                         },
                         () = &mut released => {
                             log::info!("Voices released, OmniVoice reply stopped");
@@ -392,6 +404,7 @@ impl Omni {
         }
         .await;
         self.drop_if_stalled(&mut running, &result);
+        self.alive.store(running.is_some(), Ordering::Relaxed);
         if let Err(e) = result {
             log::error!("OmniVoice reply failed: {e:#}");
             let _ = tx.send(Err(std::io::Error::other(format!("{e:#}")))).await;
@@ -777,13 +790,13 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     #[tokio::test]
     async fn an_idle_server_stops() {
         let f = fake_with(|mut omni| {
-            omni.config.idle = Duration::from_millis(200);
+            omni.config.idle = Duration::from_millis(500);
             omni
         });
         tokio::spawn(f.omni.clone().watch_idle());
         f.omni.prepare("mia").await.unwrap();
         assert!(f.omni.is_running());
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!f.omni.is_running(), "still running after its idle time");
     }
 

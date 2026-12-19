@@ -267,7 +267,13 @@ async fn voice_prepare(
         Err(rejection) => return bad_request(rejection.body_text()),
     };
     if let Some(omni) = engine.omni_voice(Some(&request.voice)) {
-        return match omni.prepare(&request.voice).await {
+        // In a task of its own, so that a caller who gives up does not leave a half-started
+        // server: the prepare finishes, or fails and cleans up, either way.
+        let voice = request.voice.clone();
+        let prepared = tokio::spawn(async move { omni.prepare(&voice).await })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("prepare task failed: {e}")));
+        return match prepared {
             Ok(()) => {
                 Json(serde_json::json!({ "voice": request.voice, "ready": true })).into_response()
             }
