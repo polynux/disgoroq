@@ -25,6 +25,9 @@ type EngineTTSClient struct {
 	defaultVoice string
 	sampleRate   int
 	httpClient   *http.Client
+	// controlClient prepares and releases voices: a prepare may load a model, longer than
+	// the speech requests' header timeout.
+	controlClient *http.Client
 }
 
 // EngineTTSConfig configures EngineTTSClient.
@@ -59,7 +62,55 @@ func NewEngineTTSClient(cfg EngineTTSConfig) *EngineTTSClient {
 		defaultVoice: cfg.DefaultVoice,
 		sampleRate:   cfg.SampleRate,
 		httpClient:   &http.Client{Transport: transport},
+		// Loading OmniVoice and calibrating a voice takes seconds; a cold disk, more.
+		controlClient: &http.Client{Timeout: 3 * time.Minute},
 	}
+}
+
+// PrepareVoice implements VoicePreparer: the engine starts what the voice needs (its OmniVoice
+// server) and registers it. An empty name is the configured default voice; with none, the
+// engine's own default needs nothing.
+func (c *EngineTTSClient) PrepareVoice(ctx context.Context, voice string) error {
+	if voice == "" {
+		voice = c.defaultVoice
+	}
+	if voice == "" {
+		return nil
+	}
+	return c.control(ctx, "/v1/voice/prepare", map[string]string{"voice": voice})
+}
+
+// ReleaseVoices implements VoicePreparer: the engine stops its OmniVoice server, which frees
+// its GPU memory; the next prepare or reply starts it again.
+func (c *EngineTTSClient) ReleaseVoices(ctx context.Context) error {
+	return c.control(ctx, "/v1/voice/release", struct{}{})
+}
+
+// control posts a JSON payload to one of the engine's voice routes and checks the answer.
+func (c *EngineTTSClient) control(ctx context.Context, path string, payload any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode %s request: %w", path, err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create %s request: %w", path, err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.controlClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("voice engine unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var apiErr engineError
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
+			return fmt.Errorf("voice engine returned %d on %s: %s", resp.StatusCode, path, apiErr.Error)
+		}
+		return fmt.Errorf("voice engine returned %d on %s: %s", resp.StatusCode, path, string(raw))
+	}
+	return nil
 }
 
 // open sends the request and checks the response; the caller closes the body.

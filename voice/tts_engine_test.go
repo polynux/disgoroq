@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -190,4 +191,43 @@ func TestEngineClientStopsWhenTheContextEnds(t *testing.T) {
 	for range chunks {
 		// drained until the client closes the channel
 	}
+}
+
+// The engine's voice routes: prepare names the voice (the configured default when none is
+// given), release frees them, and the engine's error message comes back.
+func TestEngineClientPreparesAndReleasesVoices(t *testing.T) {
+	var calls []string
+	status := http.StatusOK
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		calls = append(calls, r.URL.Path+" "+fmt.Sprint(body["voice"]))
+		w.WriteHeader(status)
+		if status != http.StatusOK {
+			_, _ = w.Write([]byte(`{"error":"the OmniVoice server exited while starting"}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := newTestEngineClient(server.URL, "mia")
+	ctx := context.Background()
+
+	require.NoError(t, client.PrepareVoice(ctx, "lola"))
+	require.NoError(t, client.PrepareVoice(ctx, ""))
+	require.NoError(t, client.ReleaseVoices(ctx))
+	assert.Equal(t, []string{
+		"/v1/voice/prepare lola",
+		"/v1/voice/prepare mia",
+		"/v1/voice/release <nil>",
+	}, calls)
+
+	status = http.StatusServiceUnavailable
+	err := client.PrepareVoice(ctx, "mia")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exited while starting")
+
+	// Without any voice configured, the engine's default needs nothing.
+	calls = nil
+	require.NoError(t, newTestEngineClient(server.URL, "").PrepareVoice(ctx, ""))
+	assert.Empty(t, calls)
 }

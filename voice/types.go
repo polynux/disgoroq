@@ -91,6 +91,14 @@ type TTSClient interface {
 	Close() error
 }
 
+// VoicePreparer is a TTSClient whose voices hold resources while in use (the voice engine's
+// OmniVoice server, on the GPU). PrepareVoice readies a voice before its first reply, so that
+// it comes without a model load; ReleaseVoices frees what the voices hold.
+type VoicePreparer interface {
+	PrepareVoice(ctx context.Context, voice string) error
+	ReleaseVoices(ctx context.Context) error
+}
+
 // TTSRequest represents a text-to-speech request.
 type TTSRequest struct {
 	// Text is the text to synthesize.

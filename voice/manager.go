@@ -260,6 +260,13 @@ func (m *Manager) SetState(guildID string, state AgentState) {
 	}
 }
 
+// HasSessions reports whether the bot is in a voice channel in any guild.
+func (m *Manager) HasSessions() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions) > 0
+}
+
 // IsConnected returns true if connected to a voice channel in the guild.
 func (m *Manager) IsConnected(guildID string) bool {
 	m.mu.RLock()

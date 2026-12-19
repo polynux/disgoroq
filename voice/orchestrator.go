@@ -746,11 +746,27 @@ func (o *Orchestrator) processBufferedAudio(guildID, userID string, conv *VoiceC
 	}
 }
 
-// handleJoin is called when the bot joins a voice channel.
+// handleJoin is called when the bot joins a voice channel. It has the engine get the voice
+// ready (start its OmniVoice server), so that the first reply comes without a model load.
 func (o *Orchestrator) handleJoin(guildID, channelID string) {
 	logger.Info("Voice orchestrator handling join",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
+
+	preparer, ok := o.ttsClient.(VoicePreparer)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	start := time.Now()
+	if err := preparer.PrepareVoice(ctx, o.config.TTS.DefaultVoice); err != nil {
+		logger.Warn("Voice engine could not prepare the voice; the first reply will",
+			zap.String("voice", o.config.TTS.DefaultVoice), zap.Error(err))
+		return
+	}
+	logger.Info("Voice ready",
+		zap.String("voice", o.config.TTS.DefaultVoice), zap.Duration("took", time.Since(start)))
 }
 
 // handleLeave is called when the bot leaves a voice channel.
@@ -766,6 +782,15 @@ func (o *Orchestrator) handleLeave(guildID string) {
 
 	logger.Info("Voice orchestrator handling leave",
 		zap.String("guild_id", guildID))
+
+	// Out of the last voice channel: the engine frees what the voices hold on the GPU.
+	if preparer, ok := o.ttsClient.(VoicePreparer); ok && !o.manager.HasSessions() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := preparer.ReleaseVoices(ctx); err != nil {
+			logger.Warn("Voice engine could not release the voices", zap.Error(err))
+		}
+	}
 }
 
 // transitionState handles state transitions.

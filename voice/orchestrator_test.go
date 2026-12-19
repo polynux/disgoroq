@@ -148,3 +148,40 @@ func TestSpeakReplyLeavesAVoiceTurnAlone(t *testing.T) {
 	o.SpeakReply(context.Background(), "g1", "111", "après")
 	assert.Equal(t, []string{"après"}, tts.texts)
 }
+
+// preparingTTS is a recordingTTS that also records voice prepares and releases.
+type preparingTTS struct {
+	recordingTTS
+	prepared []string
+	released int
+}
+
+func (p *preparingTTS) PrepareVoice(ctx context.Context, voice string) error {
+	p.prepared = append(p.prepared, voice)
+	return nil
+}
+
+func (p *preparingTTS) ReleaseVoices(ctx context.Context) error {
+	p.released++
+	return nil
+}
+
+// Joining gets the configured voice ready; only leaving the last voice channel releases it.
+func TestJoinPreparesTheVoiceAndTheLastLeaveReleasesIt(t *testing.T) {
+	tts := &preparingTTS{}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	o.config.TTS.DefaultVoice = "mia"
+	o.manager.sessions["g2"] = &VoiceSession{GuildID: "g2", ChannelID: "333"}
+
+	o.handleJoin("g1", "222")
+	assert.Equal(t, []string{"mia"}, tts.prepared)
+
+	// The manager forgets a guild before it calls handleLeave.
+	delete(o.manager.sessions, "g1")
+	o.handleLeave("g1")
+	assert.Equal(t, 0, tts.released, "still in a voice channel in g2")
+
+	delete(o.manager.sessions, "g2")
+	o.handleLeave("g2")
+	assert.Equal(t, 1, tts.released)
+}
