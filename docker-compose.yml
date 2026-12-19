@@ -57,9 +57,8 @@ services:
     build:
       context: ./voice-engine
       target: cuda
-      # omnivoice.cpp fork (branch msi-perf) beside this repository
-      additional_contexts:
-        omnivoice: ../omnivoice.cpp
+      # Needs the omnivoice.cpp fork as a build context, which msi's Compose 2.5 can't
+      # express: build with the `docker build` line at the top of voice-engine/Dockerfile.
     # `gpus: all` in newer Compose; this form also works on msi's Compose 2.5
     deploy:
       resources:
