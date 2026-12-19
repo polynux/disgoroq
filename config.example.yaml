@@ -345,8 +345,8 @@ voice:
   idle_timeout_ms: 3000
 
   # A reply is generated whole, then said once nobody has spoken for reply_gap_ms, and at least
-  # reply_cooldown_ms after the end of the previous reply. vad_speech_min_ms of speech from
-  # anyone meanwhile drops it: the next reply answers what was said too. Both apply live.
+  # reply_cooldown_ms after the end of the previous reply. A turn of vad_speech_min_ms from one
+  # person meanwhile drops it: the next reply answers what was said too. Both apply live.
   reply_gap_ms: 1200
   reply_cooldown_ms: 8000
 

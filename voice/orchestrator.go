@@ -444,10 +444,11 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 		if o.talkedOver(conv) {
 			return dropped("people spoke while it was prepared")
 		}
-		o.rememberReply(guildID, conv, botID, reply)
-		o.sendTTSFallback(guildID, reply)
-		// The text stands for the reply: the pause and the cooldown follow it too.
-		o.endSpeech(guildID)
+		if o.sendTTSFallback(guildID, reply) {
+			// The text stands for the reply: the pause and the cooldown follow it too.
+			o.rememberReply(guildID, conv, botID, reply)
+			o.endSpeech(guildID)
+		}
 		return fmt.Errorf("TTS generation failed: %w", err)
 	}
 	if why := o.awaitReplySlot(ctx, conv); why != "" {
@@ -491,8 +492,8 @@ func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversati
 	}
 }
 
-// talkedOver reports whether someone has said a whole turn (VADSpeechMinMs) since the turn
-// of the reply being prepared was taken. Counted per person, so that the speech dropping the
+// talkedOver reports whether someone waiting for their turn has said a whole turn
+// (VADSpeechMinMs) while a reply was prepared. Counted per person, so that the speech dropping the
 // reply is a turn of its own, transcribed next.
 func (o *Orchestrator) talkedOver(conv *VoiceConversation) bool {
 	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
@@ -816,9 +817,8 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 	conv.mu.Lock()
 	turn, ok := conv.speakers[ssrc]
 	delete(conv.speakers, ssrc)
-	for _, other := range conv.speakers {
-		other.spokenWhilePreparingMs = 0
-	}
+	// Others keep what they said while an earlier reply was prepared: a whole turn of it
+	// drops this reply too, so that the reply after answers them all at once.
 	conv.mu.Unlock()
 	if !ok {
 		return
@@ -1106,15 +1106,19 @@ func (o *Orchestrator) endProcessing(conv *VoiceConversation) {
 	conv.mu.Unlock()
 }
 
-func (o *Orchestrator) sendTTSFallback(guildID, text string) {
+// sendTTSFallback posts text when speech failed, with FallbackToText; it reports whether the
+// text was posted.
+func (o *Orchestrator) sendTTSFallback(guildID, text string) bool {
 	if !o.config.TTS.FallbackToText {
-		return
+		return false
 	}
 	if err := o.manager.SendTextFallback(context.Background(), guildID, text); err != nil {
 		logger.Warn("Failed to send TTS text fallback",
 			zap.String("guild_id", guildID),
 			zap.Error(err))
+		return false
 	}
+	return true
 }
 
 // ttsRequest asks for ttsText in the configured voice, at the temperature of the current

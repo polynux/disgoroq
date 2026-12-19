@@ -282,3 +282,61 @@ func TestATextFallbackStartsTheCooldown(t *testing.T) {
 	tts.mu.Unlock()
 	assert.GreaterOrEqual(t, p.at.Sub(failedAt), 550*time.Millisecond)
 }
+
+// Two people each say a whole turn while a reply is prepared: one reply answers them both.
+func TestTwoTurnsSpokenOverAReplyGetOneAnswer(t *testing.T) {
+	tts := &echoTTS{held: newStage()}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "moi aussi", "et moi"}}, tts, 50, 0)
+
+	say(o, 1, "alice", 10)
+	<-tts.held.entered
+	say(o, 2, "bob", 10)
+	say(o, 3, "carol", 10)
+	close(tts.held.release)
+
+	assert.Equal(t, "réponse 3", nextPlayed(t, plays).text)
+	select {
+	case p := <-plays:
+		t.Fatalf("%q played too", p.text)
+	case <-time.After(300 * time.Millisecond):
+	}
+	assert.Equal(t, []string{"salut", "moi aussi", "et moi", "réponse 3"}, historyTexts(o))
+}
+
+// A reply people talked over is not posted as text when its speech synthesis fails.
+func TestAFailedReplyPeopleTalkedOverIsNotPosted(t *testing.T) {
+	tts := &echoTTS{held: newStage(), failFirst: true}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "attends"}}, tts, 50, 0)
+	posted := o.manager.client.Rest.(*recordingRest)
+
+	say(o, 1, "alice", 10)
+	<-tts.held.entered
+	say(o, 2, "bob", 10)
+	close(tts.held.release)
+
+	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text)
+	assert.Empty(t, posted.posted)
+	assert.Equal(t, []string{"salut", "attends", "réponse 2"}, historyTexts(o))
+}
+
+// When speech synthesis fails and no text is posted instead, nothing counts as said.
+func TestAReplyNeitherSpokenNorPostedIsNotRemembered(t *testing.T) {
+	tts := &echoTTS{failFirst: true}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "ça va"}}, tts, 0, 60000)
+	o.config.TTS.FallbackToText = false
+
+	say(o, 1, "alice", 10)
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		tts.mu.Lock()
+		failed := !tts.failedAt.IsZero()
+		tts.mu.Unlock()
+		if failed {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "speech synthesis was never tried")
+		time.Sleep(10 * time.Millisecond)
+	}
+	say(o, 2, "bob", 10)
+
+	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text, "held by a cooldown from a reply nobody got")
+}
