@@ -32,6 +32,7 @@ const FIRST_PIECE_MAX_CHARS: usize = 60;
 /// Pieces shorter than this are joined to the next one: OmniVoice says little well.
 const MIN_PIECE_CHARS: usize = 12;
 
+#[derive(Clone)]
 pub struct OmniConfig {
     /// omnivoice.cpp's `tts-server` binary.
     pub server: PathBuf,
@@ -506,6 +507,169 @@ mod tests {
         out.extend(d.push(&bytes[1..3]));
         out.extend(d.push(&bytes[3..]));
         assert_eq!(out, [0.5, -0.5]);
+    }
+
+    /// A stand-in for tts-server: --port <n> --steps <n> and the voice/speech endpoints; it
+    /// logs each request body to $FAKE_LOG, answers 120 ms of a tone per request, and nothing
+    /// for the text "silence".
+    const FAKE_SERVER: &str = r#"
+import http.server, json, math, os, struct, sys
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+log = open(os.environ["FAKE_LOG"], "a")
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body.pop("wav_b64", None)
+        log.write(json.dumps({"path": self.path, **body}) + "\n"); log.flush()
+        self.send_response(200); self.end_headers()
+        if self.path == "/v1/audio/speech" and body["input"] != "silence":
+            n = 2880
+            self.wfile.write(b"".join(struct.pack("<h", int(8000 * math.sin(i / 10))) for i in range(n)))
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+
+    struct Fake {
+        dir: tempfile::TempDir,
+        omni: Omni,
+    }
+
+    fn fake(port: u16) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake.py");
+        std::fs::write(&script, FAKE_SERVER).unwrap();
+        let server = dir.path().join("tts-server");
+        std::fs::write(
+            &server,
+            format!(
+                "#!/bin/sh\nFAKE_LOG={} exec python3 {} \"$@\"\n",
+                dir.path().join("requests.log").display(),
+                script.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let voices = dir.path().join("voices");
+        std::fs::create_dir(&voices).unwrap();
+        std::fs::write(voices.join("mia.wav"), b"RIFF").unwrap();
+        std::fs::write(voices.join("mia.txt"), "Bonjour.\n").unwrap();
+        let omni = Omni::new(OmniConfig {
+            server,
+            model: "m.gguf".into(),
+            codec: "c.gguf".into(),
+            voices_dir: voices,
+            port,
+            steps: 32,
+            first_steps: 16,
+            idle: Duration::from_secs(3600),
+            target_lufs: -16.0,
+        });
+        Fake { dir, omni }
+    }
+
+    impl Fake {
+        fn requests(&self) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(self.dir.path().join("requests.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        async fn speak(&self, text: &str) -> (usize, Vec<String>) {
+            let (tx, mut rx) = mpsc::channel(4);
+            let speaking = self.omni.speak("mia", text, tx);
+            let collect = async {
+                let (mut bytes, mut errors) = (0, Vec::new());
+                while let Some(chunk) = rx.recv().await {
+                    match chunk {
+                        Ok(b) => bytes += b.len(),
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+                (bytes, errors)
+            };
+            tokio::join!(speaking, collect).1
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_runs_from_prepare_to_release() {
+        let f = fake(18_961);
+        assert!(!f.omni.is_running().await);
+        f.omni.prepare("mia").await.unwrap();
+        assert!(f.omni.is_running().await);
+        let requests = f.requests();
+        assert_eq!(requests[0]["path"], "/v1/audio/voices");
+        assert_eq!(requests[0]["ref_text"], "Bonjour.");
+        assert_eq!(
+            requests[1]["input"],
+            crate::api::CALIBRATION_TEXT,
+            "the voice is calibrated"
+        );
+        // A second prepare finds the voice registered.
+        f.omni.prepare("mia").await.unwrap();
+        assert_eq!(f.requests().len(), 2);
+        f.omni.release().await;
+        assert!(!f.omni.is_running().await);
+        let down = reqwest::get("http://127.0.0.1:18961/health").await;
+        assert!(down.is_err(), "the server still answers after release");
+    }
+
+    #[tokio::test]
+    async fn a_reply_streams_piece_by_piece_the_first_with_fewer_steps() {
+        let f = fake(18_962);
+        let (bytes, errors) = f
+            .speak("Salut tout le monde ! Ça va bien ? Moi je suis fatiguée.")
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bytes, 3 * 2880 * 2, "every piece is passed on");
+        let speech: Vec<_> = f
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r["path"] == "/v1/audio/speech" && r["input"] != crate::api::CALIBRATION_TEXT
+            })
+            .collect();
+        let steps: Vec<_> = speech
+            .iter()
+            .map(|r| r["steps"].as_u64().unwrap())
+            .collect();
+        assert_eq!(steps, [16, 32, 32]);
+        assert_eq!(speech[2]["input"], "Moi je suis fatiguée.");
+        f.omni.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_piece_without_audio_is_an_error() {
+        let f = fake(18_963);
+        let (_, errors) = f.speak("silence").await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("no audio"), "{errors:?}");
+        f.omni.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_dies_at_start_is_reported() {
+        let f = fake(18_964);
+        let dies = f.dir.path().join("dies");
+        std::fs::write(&dies, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&dies, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let omni = Omni::new(OmniConfig {
+            server: dies,
+            ..f.omni.config.clone()
+        });
+        let err = omni.prepare("mia").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("exited while starting"),
+            "{err:#}"
+        );
+        assert!(!omni.is_running().await);
     }
 
     #[test]
