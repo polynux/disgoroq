@@ -371,8 +371,8 @@ func (vc *VoiceCommands) handleStatus(e *events.ApplicationCommandInteractionCre
 
 		// Get current voice channel
 		manager := vc.orchestrator.GetManager()
-		if session, exists := manager.GetSession(guildIDStr); exists {
-			channelID, err := snowflake.Parse(session.ChannelID)
+		if voiceChannel, exists := manager.ChannelID(guildIDStr); exists {
+			channelID, err := snowflake.Parse(voiceChannel)
 			if err == nil {
 				channel, err := vc.client.Rest.GetChannel(channelID)
 				if err == nil && channel != nil {

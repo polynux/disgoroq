@@ -413,8 +413,8 @@ func (o *Orchestrator) SpeakReply(ctx context.Context, guildID, channelID, text 
 	if !exists {
 		return
 	}
-	session, inVoice := o.manager.GetSession(guildID)
-	if channelID != conv.TextChannelID && !(inVoice && channelID == session.ChannelID) {
+	voiceChannel, inVoice := o.manager.ChannelID(guildID)
+	if channelID != conv.TextChannelID && !(inVoice && channelID == voiceChannel) {
 		return
 	}
 	if !o.beginProcessing(conv) {

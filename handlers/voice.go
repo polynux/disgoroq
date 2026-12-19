@@ -2,12 +2,12 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
 	"go.uber.org/zap"
 
@@ -32,13 +32,10 @@ func NewVoiceHandler(orchestrator *voice.Orchestrator, repo *database.Repository
 	}
 }
 
-// HandleVoiceStateUpdate handles voice state update events from Discord.
-// This is used for auto-join functionality and DAVE encryption tracking.
+// HandleVoiceStateUpdate handles voice state update events from Discord: auto-join, auto-leave
+// and the bot's own moves. disgo runs it on the gateway's goroutine, so it must never wait on
+// a later gateway event: a voice join waits for two of them.
 func (h *VoiceHandler) HandleVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
-	// Forward voice state update to active voice connection for DAVE encryption
-	// This must happen before any other logic to ensure DAVE can track users
-	h.forwardToVoiceConnection(e)
-
 	// Skip if orchestrator or repo is not initialized
 	if h.orchestrator == nil || h.repo == nil {
 		return
@@ -97,41 +94,25 @@ func (h *VoiceHandler) HandleVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 			// Find a text channel for fallback messages
 			textChannelID := h.findDefaultTextChannel(e.VoiceState.GuildID)
 
-			// Use a longer context for voice join (DAVE handshake can take 30+ seconds)
-			joinCtx, joinCancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer joinCancel()
-
-			// Join the voice channel
-			if err := h.orchestrator.JoinVoice(joinCtx, guildID, autoJoinChannel, textChannelID); err != nil {
-				logger.Error("Failed to auto-join voice channel",
-					zap.String("guild_id", guildID),
-					zap.String("channel_id", autoJoinChannel),
-					zap.Error(err))
-			}
+			// Join off the gateway's goroutine: the join waits for the voice events the
+			// gateway delivers. A DAVE handshake can take 30+ seconds.
+			go func() {
+				joinCtx, joinCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer joinCancel()
+				err := h.orchestrator.JoinVoice(joinCtx, guildID, autoJoinChannel, textChannelID)
+				switch {
+				case errors.Is(err, voice.ErrAlreadyConnected):
+					// Someone else's arrival started the join.
+				case err != nil:
+					logger.Error("Failed to auto-join voice channel",
+						zap.String("guild_id", guildID),
+						zap.String("channel_id", autoJoinChannel),
+						zap.Error(err))
+				}
+			}()
 		}
 	}
 
-}
-
-// forwardToVoiceConnection forwards voice state updates to the voice manager.
-// The voice manager handles routing to active connections for DAVE encryption.
-// This is required for DAVE to track users joining/leaving the voice channel.
-func (h *VoiceHandler) forwardToVoiceConnection(e *events.GuildVoiceStateUpdate) {
-	// Forward to the voice manager which handles routing to active connections
-	// The voice manager will check if there's an active connection for this guild
-	// and forward the event to DAVE for encryption tracking
-	evt := gateway.EventVoiceStateUpdate{
-		VoiceState: e.GenericGuildVoiceState.VoiceState,
-		Member:     e.GenericGuildVoiceState.Member,
-	}
-
-	// Use the bot's voice manager which handles connection lifecycle properly
-	h.client.VoiceManager.HandleVoiceStateUpdate(evt)
-
-	logger.Debug("Forwarded voice state update to voice manager",
-		zap.String("guild_id", e.VoiceState.GuildID.String()),
-		zap.String("user_id", e.VoiceState.UserID.String()),
-		zap.String("channel_id", channelIDStr(e.VoiceState.ChannelID)))
 }
 
 // channelIDStr safely converts a channel ID pointer to string.
@@ -144,15 +125,15 @@ func channelIDStr(id *snowflake.ID) string {
 
 // handleBotVoiceStateUpdate handles voice state updates for the bot itself.
 func (h *VoiceHandler) handleBotVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
-	// If the bot was disconnected
-	if e.VoiceState.ChannelID == nil {
-		logger.Info("Bot was disconnected from voice channel",
-			zap.String("guild_id", e.VoiceState.GuildID.String()))
-
-		// Clean up the orchestrator state
-		if h.orchestrator.IsConnected(e.VoiceState.GuildID.String()) {
-			_ = h.orchestrator.LeaveVoice(e.VoiceState.GuildID.String())
-		}
+	guildID := e.VoiceState.GuildID.String()
+	if e.VoiceState.ChannelID != nil {
+		// Someone moved the bot: disgo reconnects, and the session follows it.
+		h.orchestrator.GetManager().FollowMove(guildID, e.VoiceState.ChannelID.String())
+		return
+	}
+	logger.Info("Bot was disconnected from voice channel", zap.String("guild_id", guildID))
+	if h.orchestrator.IsConnected(guildID) {
+		_ = h.orchestrator.LeaveVoice(guildID)
 	}
 }
 
@@ -165,22 +146,20 @@ func (h *VoiceHandler) maybeLeaveEmptyChannel(e *events.GuildVoiceStateUpdate) {
 		return
 	}
 
-	// Get the voice connection
-	manager := h.orchestrator.GetManager()
-	session, exists := manager.GetSession(guildID.String())
+	botChannel, exists := h.orchestrator.GetManager().ChannelID(guildID.String())
 	if !exists {
 		return
 	}
 
 	oldChannelID := channelIDStr(e.OldVoiceState.ChannelID)
 	newChannelID := channelIDStr(e.VoiceState.ChannelID)
-	if oldChannelID != session.ChannelID || newChannelID == session.ChannelID {
+	if oldChannelID != botChannel || newChannelID == botChannel {
 		return
 	}
 
 	humansRemaining := 0
 	for state := range h.client.Caches.VoiceStates(guildID) {
-		if state.ChannelID == nil || state.ChannelID.String() != session.ChannelID {
+		if state.ChannelID == nil || state.ChannelID.String() != botChannel {
 			continue
 		}
 		if state.UserID == h.client.ID() {
@@ -195,19 +174,19 @@ func (h *VoiceHandler) maybeLeaveEmptyChannel(e *events.GuildVoiceStateUpdate) {
 	if humansRemaining > 0 {
 		logger.Debug("Voice channel still has active users",
 			zap.String("guild_id", guildID.String()),
-			zap.String("channel_id", session.ChannelID),
+			zap.String("channel_id", botChannel),
 			zap.Int("humans_remaining", humansRemaining))
 		return
 	}
 
 	logger.Info("Leaving empty voice channel",
 		zap.String("guild_id", guildID.String()),
-		zap.String("channel_id", session.ChannelID))
+		zap.String("channel_id", botChannel))
 
 	if err := h.orchestrator.LeaveVoice(guildID.String()); err != nil {
 		logger.Error("Failed to leave empty voice channel",
 			zap.String("guild_id", guildID.String()),
-			zap.String("channel_id", session.ChannelID),
+			zap.String("channel_id", botChannel),
 			zap.Error(err))
 	}
 }

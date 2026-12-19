@@ -3,8 +3,10 @@ package voice
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ import (
 type Manager struct {
 	client    *bot.Client
 	sessions  map[string]*VoiceSession // guildID -> session
+	joining   map[string]bool          // guilds whose join is under way
 	mu        sync.RWMutex
 	onJoin    func(guildID, channelID string)
 	onLeave   func(guildID string)
@@ -66,6 +69,7 @@ func NewManager(client *bot.Client, cfg config.VoiceConfig) *Manager {
 	return &Manager{
 		client:             client,
 		sessions:           make(map[string]*VoiceSession),
+		joining:            make(map[string]bool),
 		opusDecoders:       make(map[string]*OpusDecodeSession),
 		streamBufferSizeMs: streamBufferSizeMs,
 		audioFrameDuration: frameDuration,
@@ -73,25 +77,12 @@ func NewManager(client *bot.Client, cfg config.VoiceConfig) *Manager {
 	}
 }
 
-// JoinVoice connects the bot to a voice channel in a guild.
+// JoinVoice connects the bot to a voice channel in a guild. A join already under way for
+// the guild makes it return ErrAlreadyConnected.
+//
+// m.mu is held only around the bookkeeping: opening the connection waits for Discord's voice
+// events, and the handlers of those events read this manager.
 func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannelID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Check if already connected to this guild
-	if session, exists := m.sessions[guildID]; exists {
-		if session.ChannelID == channelID {
-			return ErrAlreadyConnected
-		}
-		// Leave current channel first
-		logger.Info("Leaving current voice channel before joining new one",
-			zap.String("guild_id", guildID),
-			zap.String("old_channel", session.ChannelID),
-			zap.String("new_channel", channelID))
-		m.leaveVoiceLocked(ctx, guildID)
-	}
-
-	// Convert string IDs to snowflake
 	guildSnowflake, err := snowflake.Parse(guildID)
 	if err != nil {
 		return fmt.Errorf("invalid guild ID: %w", err)
@@ -100,6 +91,30 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 	if err != nil {
 		return fmt.Errorf("invalid channel ID: %w", err)
 	}
+
+	m.mu.Lock()
+	if m.joining[guildID] {
+		m.mu.Unlock()
+		return ErrAlreadyConnected
+	}
+	if session, exists := m.sessions[guildID]; exists {
+		if session.ChannelID == channelID {
+			m.mu.Unlock()
+			return ErrAlreadyConnected
+		}
+		logger.Info("Leaving current voice channel before joining new one",
+			zap.String("guild_id", guildID),
+			zap.String("old_channel", session.ChannelID),
+			zap.String("new_channel", channelID))
+		_ = m.leaveVoiceLocked(ctx, guildID)
+	}
+	m.joining[guildID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.joining, guildID)
+		m.mu.Unlock()
+	}()
 
 	// Check if there's an existing connection in the voice manager and close it
 	// This can happen if leaveVoice didn't fully clean up
@@ -120,6 +135,10 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 			zap.String("guild_id", guildID),
 			zap.String("channel_id", channelID),
 			zap.Error(err))
+		// Discord may already show the bot in the channel: leave it there too.
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn.Close(closeCtx)
+		closeCancel()
 		return err
 	}
 
@@ -166,14 +185,16 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 		State:         StateIdle,
 		AudioBuffer:   NewAudioBuffer(8192, 48000, 2), // 48kHz, stereo
 	}
+	m.mu.Lock()
 	m.sessions[guildID] = session
+	m.mu.Unlock()
 
 	logger.Info("Joined voice channel",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
 
 	// Start listening for audio
-	go m.listenForAudio(conn, guildID)
+	go m.listenForAudio(conn, guildID, session)
 
 	// Notify callback
 	if m.onJoin != nil {
@@ -236,6 +257,49 @@ func (m *Manager) GetSession(guildID string) (*VoiceSession, bool) {
 	return session, exists
 }
 
+// ChannelID returns the voice channel the bot is in for a guild.
+func (m *Manager) ChannelID(guildID string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	session, exists := m.sessions[guildID]
+	if !exists {
+		return "", false
+	}
+	return session.ChannelID, true
+}
+
+// FollowMove records that the bot is now in channelID, after someone moved it: disgo
+// reconnects the voice connection itself.
+func (m *Manager) FollowMove(guildID, channelID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session, exists := m.sessions[guildID]
+	if !exists || session.ChannelID == channelID {
+		return
+	}
+	logger.Info("Bot moved to another voice channel",
+		zap.String("guild_id", guildID),
+		zap.String("old_channel", session.ChannelID),
+		zap.String("new_channel", channelID))
+	session.ChannelID = channelID
+}
+
+// stillListening reports whether the listener started for session on conn should go on:
+// the session is still the guild's, and conn still disgo's connection for it.
+func (m *Manager) stillListening(guildID string, session *VoiceSession, conn voice.Conn) bool {
+	m.mu.RLock()
+	current := m.sessions[guildID]
+	m.mu.RUnlock()
+	if current != session {
+		return false
+	}
+	guildSnowflake, err := snowflake.Parse(guildID)
+	if err != nil {
+		return false
+	}
+	return m.client.VoiceManager.GetConn(guildSnowflake) == conn
+}
+
 // GetState returns the current state for a guild.
 func (m *Manager) GetState(guildID string) AgentState {
 	m.mu.RLock()
@@ -290,7 +354,7 @@ func (m *Manager) GetVoiceConnection(guildID string) (voice.Conn, error) {
 }
 
 // listenForAudio handles incoming audio from a voice connection.
-func (m *Manager) listenForAudio(conn voice.Conn, guildID string) {
+func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *VoiceSession) {
 	logger.Info("Starting audio listener for guild", zap.String("guild_id", guildID))
 
 	// Create Opus decoder for this session
@@ -314,13 +378,15 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string) {
 	for {
 		packet, err := conn.UDP().ReadPacket()
 		if err != nil {
-			if err == io.EOF {
-				logger.Info("UDP connection closed", zap.String("guild_id", guildID))
-				return
-			}
-			if strings.Contains(err.Error(), "use of closed network connection") {
-				logger.Info("UDP connection closed (leave)", zap.String("guild_id", guildID))
-				return
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				// disgo closes the socket when the bot leaves, and also when it reconnects
+				// (the bot was moved, the voice server changed), then dials a new one.
+				if !m.stillListening(guildID, session, conn) {
+					logger.Info("UDP connection closed (leave)", zap.String("guild_id", guildID))
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+				continue
 			}
 			if strings.Contains(err.Error(), "missing key ratchet") ||
 				strings.Contains(err.Error(), "failed to DAVE decrypt") {
