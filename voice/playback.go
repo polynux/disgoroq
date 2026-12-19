@@ -66,8 +66,8 @@ func (f *pcmFramer) flush() [][]byte {
 // sendPaced writes Opus frames on a clock of one frame per frameDuration, counted from the first
 // frame rather than from the previous write, so that the rate stays exact; then silenceFrames.
 // The first frame waits for preBuffer frames (or the end of the stream) to absorb the jitter of
-// the generation; a frame that comes more than a frame late restarts the clock, so that the next
-// ones are not rushed out to catch up. A stream without frames sends no silence either.
+// the generation; a frame that comes late, after the generation fell behind, restarts the clock,
+// so that the next ones are not rushed out to catch up. A stream without frames sends no silence either.
 // It returns the number of audio frames written.
 func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan []byte, preBuffer int, frameDuration time.Duration) (int, error) {
 	var queue [][]byte
@@ -84,6 +84,8 @@ func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan [
 			return 0, ctx.Err()
 		}
 	}
+	var due time.Time
+	starved := false
 	next := func() ([]byte, bool) {
 		if len(queue) > 0 {
 			frame := queue[0]
@@ -96,16 +98,24 @@ func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan [
 		select {
 		case frame, ok := <-frames:
 			return frame, ok
+		default:
+		}
+		// The generation fell behind: the frame that ends the wait starts the clock again.
+		starved = true
+		select {
+		case frame, ok := <-frames:
+			return frame, ok
 		case <-ctx.Done():
 			return nil, false
 		}
 	}
 
-	var due time.Time
 	write := func(frame []byte) error {
-		if now := time.Now(); due.IsZero() || now.Sub(due) > frameDuration {
+		now := time.Now()
+		if due.IsZero() || (starved && now.After(due)) || now.Sub(due) > frameDuration {
 			due = now
 		}
+		starved = false
 		if wait := time.Until(due); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
