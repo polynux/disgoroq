@@ -81,6 +81,20 @@ struct ModelArgs {
     #[arg(long, env = "VOICE_ENGINE_TTS_TEMPERATURE", value_parser = optional_temperature,
           default_value = "", hide_default_value = true)]
     tts_temperature: OptionalTemperature,
+    /// Flow steps per speech frame: more may sound cleaner, each one costs time.
+    #[arg(long, env = "VOICE_ENGINE_TTS_DECODE_STEPS", default_value_t = defaults::DEFAULT_SAMPLER_DECODE_STEPS as u16,
+          value_parser = clap::value_parser!(u16).range(1..=64))]
+    tts_decode_steps: u16,
+    /// Bound on each noise value, which trims rare extreme draws; none when not set.
+    #[arg(long, env = "VOICE_ENGINE_TTS_NOISE_CLAMP", value_parser = positive_number)]
+    tts_noise_clamp: Option<f32>,
+    /// End-of-speech threshold; the model config's when not set.
+    #[arg(
+        long,
+        env = "VOICE_ENGINE_TTS_EOS_THRESHOLD",
+        allow_negative_numbers = true
+    )]
+    tts_eos_threshold: Option<f32>,
 }
 
 #[derive(Args)]
@@ -173,11 +187,20 @@ fn optional_temperature(value: &str) -> Result<OptionalTemperature, String> {
     Temperature::new(number).map(|t| OptionalTemperature(Some(t)))
 }
 
+fn positive_number(value: &str) -> Result<f32, String> {
+    match value.parse::<f32>() {
+        Ok(number) if number.is_finite() && number > 0.0 => Ok(number),
+        _ => Err(format!("{value:?} is not a positive number")),
+    }
+}
+
 fn load_model(args: &ModelArgs) -> Result<TtsModel<Backend>> {
     let (config, origin) = Config::load(Some(&args.language), None)?;
     let options = LoadOptions {
         temperature: args.tts_temperature.0,
-        ..LoadOptions::default()
+        sampler_decode_steps: args.tts_decode_steps.into(),
+        noise_clamp: args.tts_noise_clamp,
+        eos_threshold: args.tts_eos_threshold,
     };
     let model = TtsModel::load(config, origin, &options)?;
     log::info!(
@@ -299,6 +322,43 @@ mod tests {
         let argv = ["voice-engine", "serve", "--voices-dir", "v", "--llm-ctx"];
         assert!(Cli::try_parse_from(argv.iter().chain(&["1"])).is_err());
         assert!(Cli::try_parse_from(argv.iter().chain(&["1024"])).is_ok());
+    }
+
+    #[test]
+    fn the_sampler_settings_are_bounded() {
+        let model = serve_args(&[]).model;
+        assert_eq!(model.tts_decode_steps, 1);
+        assert_eq!(
+            (model.tts_noise_clamp, model.tts_eos_threshold),
+            (None, None)
+        );
+        let model = serve_args(&[
+            "--tts-decode-steps",
+            "4",
+            "--tts-noise-clamp",
+            "2",
+            "--tts-eos-threshold",
+            "-3",
+        ])
+        .model;
+        assert_eq!(model.tts_decode_steps, 4);
+        assert_eq!(
+            (model.tts_noise_clamp, model.tts_eos_threshold),
+            (Some(2.0), Some(-3.0))
+        );
+        let argv = ["voice-engine", "serve", "--voices-dir", "v"];
+        for bad in [
+            ["--tts-decode-steps", "0"],
+            ["--tts-decode-steps", "65"],
+            ["--tts-noise-clamp", "0"],
+            ["--tts-noise-clamp", "-1"],
+            ["--tts-noise-clamp", "inf"],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.iter().chain(&bad)).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
     }
 
     #[test]
