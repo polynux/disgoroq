@@ -35,13 +35,6 @@ func TestOrchestratorLimitTTSText(t *testing.T) {
 	assert.Equal(t, "hello there", o.limitTTSText("hello there general kenobi friend"))
 }
 
-func TestOrchestratorResolveSpeakerID(t *testing.T) {
-	o := &Orchestrator{}
-	conv := &VoiceConversation{LastSpeakerID: "fallback-user"}
-	assert.Equal(t, "explicit-user", o.resolveSpeakerID(conv, "explicit-user"))
-	assert.Equal(t, "fallback-user", o.resolveSpeakerID(conv, ""))
-}
-
 // recordingTTS records what would be said. Its stream fails to start, or with streams set, it
 // starts and then playback fails for want of a Discord voice connection.
 type recordingTTS struct {
@@ -92,7 +85,8 @@ func orchestratorInVoice(tts TTSClient, posted *recordingRest) *Orchestrator {
 		sessions:      map[string]*VoiceConversation{},
 	}
 	o.manager.sessions["g1"] = &VoiceSession{GuildID: "g1", ChannelID: "222", TextChannelID: "111"}
-	o.sessions["g1"] = &VoiceConversation{GuildID: "g1", TextChannelID: "111", StateManager: NewVoiceStateManager(0)}
+	o.sessions["g1"] = o.newConversation("g1", "111")
+	o.sessions["g1"].StateManager = NewVoiceStateManager(0)
 	return o
 }
 

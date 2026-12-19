@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,7 +61,6 @@ type VoiceConversation struct {
 	GuildID       string
 	TextChannelID string
 	State         AgentState
-	AudioBuffer   *AudioBufferManager
 	LastActivity  time.Time
 	CancelFunc    context.CancelFunc
 
@@ -70,14 +70,66 @@ type VoiceConversation struct {
 	// StateManager handles idle timeout and audio buffering during pauses
 	StateManager *VoiceStateManager
 
-	// LastSpeakerID tracks the most recent speaker
-	LastSpeakerID string
+	// speakers holds each person's speech since their last transcription, by Discord audio
+	// stream (SSRC), so that two people talking at once are never mixed in one transcription.
+	speakers map[uint32]*speakerTurn
 
 	// SilenceCheckCancel cancels the silence checking goroutine
 	SilenceCheckCancel context.CancelFunc
 
 	mu         sync.Mutex
 	processing bool
+}
+
+// speakerTurn is one person's speech since their last transcription.
+type speakerTurn struct {
+	audio *AudioBufferManager
+	// userID stays empty until Discord maps the stream to a user.
+	userID string
+}
+
+// newConversation is a voice session listening in guildID, with no speech yet.
+func (o *Orchestrator) newConversation(guildID, textChannelID string) *VoiceConversation {
+	idleTimeoutMs := o.config.IdleTimeoutMs
+	if idleTimeoutMs <= 0 {
+		idleTimeoutMs = 3000
+	}
+	maxHistoryLength := o.config.VoiceContextMaxLength
+	if maxHistoryLength <= 0 {
+		maxHistoryLength = 10
+	}
+	return &VoiceConversation{
+		GuildID:       guildID,
+		TextChannelID: textChannelID,
+		State:         StateListening,
+		LastActivity:  time.Now(),
+		History:       NewVoiceHistoryManager(maxHistoryLength),
+		StateManager:  NewVoiceStateManager(time.Duration(idleTimeoutMs) * time.Millisecond),
+		speakers:      map[uint32]*speakerTurn{},
+	}
+}
+
+// vadThreshold is the peak level, as a fraction of full scale, above which a frame counts as
+// speech for the end of a turn.
+func (o *Orchestrator) vadThreshold() float64 {
+	if o.config.Audio.VADAmplitudeThreshold > 0 {
+		return o.config.Audio.VADAmplitudeThreshold
+	}
+	return 0.02
+}
+
+// speaker is the turn of the person on stream ssrc, started on their first frame. Call with
+// conv.mu held.
+func (o *Orchestrator) speaker(conv *VoiceConversation, ssrc uint32) *speakerTurn {
+	turn, ok := conv.speakers[ssrc]
+	if !ok {
+		audio := NewAudioBufferManager(o.config.Audio.SampleRate, o.config.Audio.Channels,
+			max(1, int(o.config.Audio.FrameDuration()/time.Millisecond)))
+		audio.SetSilenceThresholdFromNormalized(o.vadThreshold())
+		turn = &speakerTurn{audio: audio}
+		conv.speakers[ssrc] = turn
+	}
+	return turn
 }
 
 // OrchestratorConfig contains configuration for the orchestrator.
@@ -159,44 +211,10 @@ func (o *Orchestrator) JoinVoice(ctx context.Context, guildID, channelID, textCh
 		return err
 	}
 
-	// Create conversation session
-	// Calculate idle timeout from config (default to 3000ms if not set)
-	idleTimeoutMs := o.config.IdleTimeoutMs
-	if idleTimeoutMs <= 0 {
-		idleTimeoutMs = 3000 // Default: 3 seconds
-	}
-
-	// Get max history length from config (default to 10 if not set)
-	maxHistoryLength := o.config.VoiceContextMaxLength
-	if maxHistoryLength <= 0 {
-		maxHistoryLength = 10 // Default: 10 messages
-	}
-
-	conv := &VoiceConversation{
-		GuildID:       guildID,
-		TextChannelID: textChannelID,
-		State:         StateListening,
-		AudioBuffer: NewAudioBufferManager(
-			o.config.Audio.SampleRate,
-			o.config.Audio.Channels,
-			max(1, int(o.config.Audio.FrameDuration()/time.Millisecond)),
-		),
-		LastActivity: time.Now(),
-		History:      NewVoiceHistoryManager(maxHistoryLength),
-		StateManager: NewVoiceStateManager(time.Duration(idleTimeoutMs) * time.Millisecond),
-	}
-
-	// Configure VAD threshold from config
-	vadThreshold := o.config.Audio.VADAmplitudeThreshold
-	if vadThreshold <= 0 {
-		vadThreshold = 0.02 // Default 2% of max amplitude
-	}
-	conv.AudioBuffer.SetSilenceThresholdFromNormalized(vadThreshold)
-
+	conv := o.newConversation(guildID, textChannelID)
 	logger.Info("Voice session created with VAD settings",
 		zap.String("guild_id", guildID),
-		zap.Float64("vad_threshold", vadThreshold),
-		zap.Int16("silence_level", conv.AudioBuffer.GetSilenceLevel()),
+		zap.Float64("vad_threshold", o.vadThreshold()),
 		zap.Int("silence_threshold_ms", o.config.Audio.VADSilenceMs),
 		zap.Int("speech_min_ms", o.config.Audio.VADSpeechMinMs))
 
@@ -559,12 +577,13 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 	return nil
 }
 
-// handleAudio is called when audio is received from a voice channel.
-func (o *Orchestrator) handleAudio(guildID, userID string, audio []byte) {
+// handleAudio takes a decoded 20 ms frame of one person's audio stream (ssrc). Each person's
+// frames go to their own turn; a turn ends after VADSilenceMs without their audio (see
+// endTurns), or here, at VADMaxDurationMs or after silent frames.
+func (o *Orchestrator) handleAudio(guildID string, ssrc uint32, userID string, audio []byte) {
 	o.sessionsMu.RLock()
 	conv, exists := o.sessions[guildID]
 	o.sessionsMu.RUnlock()
-
 	if !exists {
 		return
 	}
@@ -572,104 +591,59 @@ func (o *Orchestrator) handleAudio(guildID, userID string, audio []byte) {
 	conv.mu.Lock()
 	defer conv.mu.Unlock()
 
-	// Check if we're in idle timeout period
-	if conv.StateManager.IsInIdle() {
-		// Buffer audio during idle, don't process yet
-		conv.StateManager.BufferAudio(audio)
-		logger.Debug("Buffering audio during idle timeout",
-			zap.String("guild_id", guildID),
-			zap.Int("audio_bytes", len(audio)))
-		return
-	}
-
-	// Only process audio when in listening state
+	// While the bot thinks or speaks, nobody is heard.
 	if conv.State != StateListening {
-		logger.Debug("Ignoring audio - not in listening state",
-			zap.String("guild_id", guildID),
-			zap.String("state", conv.State.String()))
 		return
 	}
-
-	// Track last speaker when Discord has resolved the SSRC mapping.
+	turn := o.speaker(conv, ssrc)
 	if userID != "" {
-		conv.LastSpeakerID = userID
+		turn.userID = userID
 	}
-
-	// Add audio frame to buffer
-	conv.AudioBuffer.AddFrame(audio)
+	turn.audio.AddFrame(audio)
 	conv.LastActivity = time.Now()
 
-	// Check if we should include idle buffered audio
-	if idleBuffer := conv.StateManager.GetIdleBuffer(); len(idleBuffer) > 0 {
-		// Prepend idle buffer to audio for context
-		conv.AudioBuffer.PrependAudio(idleBuffer)
-		logger.Debug("Prepended idle buffer to audio",
-			zap.String("guild_id", guildID),
-			zap.Int("idle_buffer_bytes", len(idleBuffer)))
+	// In the pause after a reply, speech is kept for later.
+	if conv.StateManager.IsInIdle() {
+		if !conv.StateManager.CanProcess() {
+			return
+		}
+		conv.StateManager.ExitIdle()
 	}
 
-	// Get VAD settings from config
-	silenceThresholdMs := o.config.Audio.VADSilenceMs
-	if silenceThresholdMs == 0 {
-		silenceThresholdMs = 700 // Default: 700ms silence = user stopped talking
-	}
-	maxDurationMs := o.config.Audio.VADMaxDurationMs
-	if maxDurationMs == 0 {
-		maxDurationMs = 10000 // Default: 10 seconds max
-	}
-	speechMinMs := o.config.Audio.VADSpeechMinMs
-	if speechMinMs == 0 {
-		speechMinMs = 300 // Default: 300ms minimum speech
-	}
+	silenceThresholdMs := cmp.Or(o.config.Audio.VADSilenceMs, 700)
+	maxDurationMs := cmp.Or(o.config.Audio.VADMaxDurationMs, 10000)
+	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
+	bufferMs := turn.audio.Duration()
+	silenceMs := turn.audio.SilenceDuration()
+	speechMs := turn.audio.SpeechDuration()
+	hasSpeech := turn.audio.HasSpeech()
 
-	bufferMs := conv.AudioBuffer.Duration()
-	silenceMs := conv.AudioBuffer.SilenceDuration()
-	speechMs := conv.AudioBuffer.SpeechDuration()
-	hasSpeech := conv.AudioBuffer.HasSpeech()
-
-	// Log VAD status when approaching silence threshold or when speech detected
-	if silenceMs > 0 || speechMs > 100 {
-		logger.Debug("Audio VAD status",
-			zap.String("guild_id", guildID),
-			zap.Int("buffer_ms", bufferMs),
-			zap.Int("consecutive_silence_ms", silenceMs),
-			zap.Int("speech_ms", speechMs),
-			zap.Bool("has_speech", hasSpeech))
-	}
-
-	// Check for max duration (user talking too long)
-	if bufferMs >= maxDurationMs && hasSpeech {
+	switch {
+	case bufferMs >= maxDurationMs && hasSpeech:
 		logger.Info("Max duration reached, processing audio",
 			zap.String("guild_id", guildID),
+			zap.Uint32("ssrc", ssrc),
 			zap.Int("buffer_ms", bufferMs),
 			zap.Int("speech_ms", speechMs))
-		go o.processBufferedAudio(guildID, o.resolveSpeakerID(conv, userID), conv)
-		return
-	}
-
-	// Check for silence after speech (user stopped talking)
-	// Only process if we have enough speech content
-	if silenceMs >= silenceThresholdMs {
-		if hasSpeech && speechMs >= speechMinMs {
-			logger.Info("Silence detected after speech, processing audio",
-				zap.String("guild_id", guildID),
-				zap.Int("buffer_ms", bufferMs),
-				zap.Int("speech_ms", speechMs),
-				zap.Int("silence_ms", silenceMs))
-			go o.processBufferedAudio(guildID, o.resolveSpeakerID(conv, userID), conv)
-		} else if hasSpeech && speechMs < speechMinMs {
-			// Very short speech - clear buffer, likely noise
-			logger.Debug("Discarding short speech segment (likely noise)",
-				zap.String("guild_id", guildID),
-				zap.Int("speech_ms", speechMs),
-				zap.Int("min_speech_ms", speechMinMs))
-			conv.AudioBuffer.Clear()
-		}
+		go o.processBufferedAudio(guildID, conv, ssrc)
+	case silenceMs >= silenceThresholdMs && hasSpeech && speechMs >= speechMinMs:
+		logger.Info("Silence detected after speech, processing audio",
+			zap.String("guild_id", guildID),
+			zap.Uint32("ssrc", ssrc),
+			zap.Int("buffer_ms", bufferMs),
+			zap.Int("speech_ms", speechMs),
+			zap.Int("silence_ms", silenceMs))
+		go o.processBufferedAudio(guildID, conv, ssrc)
+	case silenceMs >= silenceThresholdMs && hasSpeech:
+		// Very short speech, likely noise
+		delete(conv.speakers, ssrc)
 	}
 }
 
 // processBufferedAudio processes accumulated audio through STT and AI.
-func (o *Orchestrator) processBufferedAudio(guildID, userID string, conv *VoiceConversation) {
+// One turn at a time: while another is processed, this speaker's turn waits for the next
+// endTurns.
+func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversation, ssrc uint32) {
 	if !o.beginProcessing(conv) {
 		logger.Debug("Skipping duplicate buffered audio processing",
 			zap.String("guild_id", guildID))
@@ -678,12 +652,14 @@ func (o *Orchestrator) processBufferedAudio(guildID, userID string, conv *VoiceC
 	defer o.endProcessing(conv)
 
 	conv.mu.Lock()
-	// Get audio from buffer with silence trimmed
-	audio := conv.AudioBuffer.GetTrimmedAudio()
-	if userID == "" {
-		userID = conv.LastSpeakerID
-	}
+	turn, ok := conv.speakers[ssrc]
+	delete(conv.speakers, ssrc)
 	conv.mu.Unlock()
+	if !ok {
+		return
+	}
+	audio := turn.audio.GetTrimmedAudio()
+	userID := turn.userID
 
 	if len(audio) == 0 {
 		logger.Debug("No audio in buffer to process (after trimming silence)", zap.String("guild_id", guildID))
@@ -873,125 +849,65 @@ func (o *Orchestrator) OnStateChange(callback func(guildID string, oldState, new
 	o.onStateChange = callback
 }
 
-// silenceChecker periodically checks for silence based on wall-clock time.
-// This is needed because Discord doesn't send audio packets during silence,
-// so we can't rely on frame counting alone.
+// silenceChecker ends turns on wall-clock time: Discord sends no packets while someone is silent,
+// so their frames alone cannot tell that they stopped.
 func (o *Orchestrator) silenceChecker(ctx context.Context, guildID string, conv *VoiceConversation) {
-	// Get VAD settings from config
-	silenceThresholdMs := o.config.Audio.VADSilenceMs
-	if silenceThresholdMs == 0 {
-		silenceThresholdMs = 700 // Default: 700ms silence = user stopped talking
-	}
-	speechMinMs := o.config.Audio.VADSpeechMinMs
-	if speechMinMs == 0 {
-		speechMinMs = 300 // Default: 300ms minimum speech
-	}
-
-	silenceThreshold := time.Duration(silenceThresholdMs) * time.Millisecond
-	checkInterval := time.Duration(silenceThresholdMs/2) * time.Millisecond
-	if checkInterval < 50*time.Millisecond {
-		checkInterval = 50 * time.Millisecond
-	}
-
-	ticker := time.NewTicker(checkInterval)
+	ticker := time.NewTicker(max(50*time.Millisecond, o.silenceThreshold()/2))
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			conv.mu.Lock()
-
-			// Check if we're in listening state
-			state := conv.State
-
-			if state != StateListening {
-				conv.mu.Unlock()
-				continue
-			}
-
-			// If we're in idle period, check if we can exit idle
-			if conv.StateManager.IsInIdle() {
-				if !conv.StateManager.CanProcess() {
-					// Still in idle timeout, skip processing
-					conv.mu.Unlock()
-					continue
-				}
-				// Idle timeout passed - exit idle and check for buffered audio
-				idleBuffer := conv.StateManager.GetIdleBuffer() // This also exits idle state
-				if len(idleBuffer) > 0 {
-					// Check if idle buffer has speech
-					conv.AudioBuffer.PrependAudio(idleBuffer)
-					if conv.AudioBuffer.HasSpeech() && conv.AudioBuffer.SpeechDuration() >= speechMinMs {
-						speakerID := conv.LastSpeakerID
-						conv.mu.Unlock()
-						logger.Info("Processing idle-buffered audio after idle timeout",
-							zap.String("guild_id", guildID),
-							zap.Int("buffer_ms", conv.AudioBuffer.Duration()),
-							zap.Int("speech_ms", conv.AudioBuffer.SpeechDuration()))
-						go o.processBufferedAudio(guildID, speakerID, conv)
-					} else {
-						// No speech in idle buffer, clear it
-						conv.AudioBuffer.Clear()
-						conv.mu.Unlock()
-					}
-				} else {
-					conv.mu.Unlock()
-				}
-				continue
-			}
-
-			// Check time since last audio
-			timeSinceLastAudio := conv.AudioBuffer.TimeSinceLastAudio()
-			if timeSinceLastAudio == 0 {
-				// No audio received yet
-				conv.mu.Unlock()
-				continue
-			}
-
-			// If silence threshold reached, process audio
-			if timeSinceLastAudio >= silenceThreshold {
-				hasSpeech := conv.AudioBuffer.HasSpeech()
-				speechMs := conv.AudioBuffer.SpeechDuration()
-
-				if hasSpeech && speechMs >= speechMinMs {
-					bufferMs := conv.AudioBuffer.Duration()
-					speakerID := conv.LastSpeakerID
-					conv.mu.Unlock()
-
-					logger.Info("Silence detected (time-based), processing audio",
-						zap.String("guild_id", guildID),
-						zap.Int("buffer_ms", bufferMs),
-						zap.Int("speech_ms", speechMs),
-						zap.Duration("silence_duration", timeSinceLastAudio))
-
-					go o.processBufferedAudio(guildID, speakerID, conv)
-				} else if hasSpeech && speechMs < speechMinMs {
-					// Very short speech - clear buffer, likely noise
-					logger.Debug("Discarding short speech segment (likely noise)",
-						zap.String("guild_id", guildID),
-						zap.Int("speech_ms", speechMs),
-						zap.Int("min_speech_ms", speechMinMs))
-					conv.AudioBuffer.Clear()
-					conv.mu.Unlock()
-				} else {
-					// No speech - just clear
-					conv.AudioBuffer.Clear()
-					conv.mu.Unlock()
-				}
-			} else {
-				conv.mu.Unlock()
-			}
+			o.endTurns(guildID, conv)
 		}
 	}
 }
 
-func (o *Orchestrator) resolveSpeakerID(conv *VoiceConversation, userID string) string {
-	if userID != "" {
-		return userID
+func (o *Orchestrator) silenceThreshold() time.Duration {
+	return time.Duration(cmp.Or(o.config.Audio.VADSilenceMs, 700)) * time.Millisecond
+}
+
+// endTurns ends the turn of everyone silent for VADSilenceMs, once the pause after the bot's
+// reply is over. The one who stopped first is transcribed; the others wait for the next call.
+// Turns with less than VADSpeechMinMs of speech are noise and dropped.
+func (o *Orchestrator) endTurns(guildID string, conv *VoiceConversation) {
+	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
+	conv.mu.Lock()
+	if conv.State != StateListening {
+		conv.mu.Unlock()
+		return
 	}
-	return conv.LastSpeakerID
+	if conv.StateManager.IsInIdle() {
+		if !conv.StateManager.CanProcess() {
+			conv.mu.Unlock()
+			return
+		}
+		conv.StateManager.ExitIdle()
+	}
+	var next uint32
+	var nextSilence time.Duration
+	for ssrc, turn := range conv.speakers {
+		silence := turn.audio.TimeSinceLastAudio()
+		if silence < o.silenceThreshold() {
+			continue
+		}
+		if !turn.audio.HasSpeech() || turn.audio.SpeechDuration() < speechMinMs {
+			delete(conv.speakers, ssrc)
+			continue
+		}
+		if silence > nextSilence {
+			next, nextSilence = ssrc, silence
+		}
+	}
+	conv.mu.Unlock()
+	if nextSilence > 0 {
+		logger.Info("Silence detected (time-based), processing audio",
+			zap.String("guild_id", guildID),
+			zap.Uint32("ssrc", next),
+			zap.Duration("silence_duration", nextSilence))
+		go o.processBufferedAudio(guildID, conv, next)
+	}
 }
 
 func (o *Orchestrator) beginProcessing(conv *VoiceConversation) bool {
@@ -1050,13 +966,6 @@ func (o *Orchestrator) limitTTSText(text string) string {
 		zap.Int("max_len", limit))
 
 	return trimmed
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // Close shuts down the orchestrator.

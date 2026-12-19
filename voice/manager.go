@@ -28,7 +28,7 @@ type Manager struct {
 	mu        sync.RWMutex
 	onJoin    func(guildID, channelID string)
 	onLeave   func(guildID string)
-	onSpeak   func(guildID, userID string, audio []byte)
+	onSpeak   func(guildID string, ssrc uint32, userID string, audio []byte)
 	onSilence func(guildID, userID string)
 
 	// Track voice connections by guildID using snowflake.ID
@@ -381,7 +381,7 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string) {
 
 		// Handle the audio packet (now as PCM)
 		if m.onSpeak != nil {
-			m.onSpeak(guildID, userIDStr, pcmData)
+			m.onSpeak(guildID, packet.SSRC, userIDStr, pcmData)
 		}
 	}
 }
@@ -642,8 +642,9 @@ func (m *Manager) OnLeave(callback func(guildID string)) {
 	m.onLeave = callback
 }
 
-// OnSpeak sets the callback for when audio is received.
-func (m *Manager) OnSpeak(callback func(guildID, userID string, audio []byte)) {
+// OnSpeak sets the callback for each decoded frame: ssrc is the sender's audio stream, userID
+// its user once Discord has mapped the stream, else empty.
+func (m *Manager) OnSpeak(callback func(guildID string, ssrc uint32, userID string, audio []byte)) {
 	m.onSpeak = callback
 }
 

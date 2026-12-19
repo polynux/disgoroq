@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -323,114 +324,66 @@ func (m *AudioBufferManager) Clear() {
 	m.lastAudioTime = time.Time{}
 }
 
-// TrimSilence removes silent frames from the beginning and end of the audio buffer.
-// Speech to text then gets no stretches of pure silence to transcribe.
-// Returns the trimmed audio data.
+// trimMargin is the audio kept on each side of the speech by TrimSilence: speech fades in and
+// out below any threshold, and the recognizer needs the start of the first word.
+const trimMargin = 200 * time.Millisecond
+
+// silenceFloor is the loudness, as RMS of full scale, below which a window holds no speech at all
+// (-54 dBFS): Discord's noise suppression leaves near-digital silence between words.
+const silenceFloor = 0.002
+
+// TrimSilence returns the buffered audio without its quiet start and end, keeping trimMargin
+// around the speech. Quiet is relative to the utterance: a window (frameMs long) more than 20 dB
+// below the loudest one, so a quiet microphone keeps all its speech. Audio with no window above
+// silenceFloor gives nothing.
 func (m *AudioBufferManager) TrimSilence() []byte {
 	audio := m.buffer.Bytes()
-	if len(audio) < 2 {
-		return audio
-	}
-
-	// Frame size in bytes: 2 bytes per sample * channels
-	frameBytes := 2 * m.channels
-
-	// Find first non-silent frame from start
-	startFrame := 0
-	for i := 0; i < len(audio)-frameBytes; i += frameBytes {
-		frame := audio[i : i+frameBytes]
-		if !m.isSilent(frame) {
-			startFrame = i / frameBytes
-			break
-		}
-	}
-
-	// Find last non-silent frame from end
-	endFrame := len(audio) / frameBytes
-	for i := len(audio) - frameBytes; i >= 0; i -= frameBytes {
-		if i+frameBytes > len(audio) {
-			continue
-		}
-		frame := audio[i : i+frameBytes]
-		if !m.isSilent(frame) {
-			endFrame = (i / frameBytes) + 1
-			break
-		}
-	}
-
-	// If entirely silent or start >= end, return empty
-	if startFrame >= endFrame {
+	windowBytes := m.sampleRate * m.frameMs / 1000 * m.channels * 2
+	if windowBytes <= 0 || len(audio) < 2 {
 		return nil
 	}
-
-	// Extract trimmed audio
-	trimmedStart := startFrame * frameBytes
-	trimmedEnd := endFrame * frameBytes
-
+	windows := (len(audio) + windowBytes - 1) / windowBytes
+	loudness := make([]float64, windows)
+	loudest := 0.0
+	for w := range loudness {
+		loudness[w] = rms(audio[w*windowBytes : min(len(audio), (w+1)*windowBytes)])
+		loudest = max(loudest, loudness[w])
+	}
+	floor := silenceFloor * 32767
+	if loudest < floor {
+		return nil
+	}
+	threshold := max(loudest/10, floor)
+	first, last := -1, -1
+	for w, level := range loudness {
+		if level >= threshold {
+			if first < 0 {
+				first = w
+			}
+			last = w
+		}
+	}
+	margin := int(trimMargin/time.Millisecond) / max(1, m.frameMs)
+	start := max(0, first-margin) * windowBytes
+	end := min(len(audio), (last+1+margin)*windowBytes)
 	logger.Debug("Trimmed silence from audio",
 		zap.Int("original_bytes", len(audio)),
-		zap.Int("trimmed_bytes", trimmedEnd-trimmedStart),
-		zap.Int("frames_removed_start", startFrame),
-		zap.Int("frames_removed_end", (len(audio)/frameBytes)-endFrame))
-
-	return audio[trimmedStart:trimmedEnd]
+		zap.Int("trimmed_bytes", end-start))
+	return audio[start:end]
 }
 
-// PrependAudio adds audio to the beginning of the buffer.
-// This is useful for prepending idle-buffered audio to get context
-// of what was said during the pause.
-func (m *AudioBufferManager) PrependAudio(audio []byte) {
-	if len(audio) == 0 {
-		return
+// rms is the root mean square of 16-bit PCM samples.
+func rms(pcm []byte) float64 {
+	n := len(pcm) / 2
+	if n == 0 {
+		return 0
 	}
-
-	// Analyze prepended audio for speech content
-	frameBytes := 2 * m.channels
-	hasSpeechInPrepended := false
-	for i := 0; i < len(audio)-frameBytes; i += frameBytes {
-		frame := audio[i : i+frameBytes]
-		if !m.isSilent(frame) {
-			hasSpeechInPrepended = true
-			break
-		}
+	var sum float64
+	for i := 0; i < n; i++ {
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
+		sum += v * v
 	}
-
-	// Get current buffer content
-	current := m.buffer.Bytes()
-
-	// Create new buffer with prepended content
-	m.buffer.Reset()
-	m.buffer.Write(audio)
-	m.buffer.Write(current)
-
-	// Update duration tracking
-	framesAdded := len(audio) / frameBytes
-	msAdded := (framesAdded * 1000) / m.sampleRate
-	m.totalMs += msAdded
-
-	// If prepended audio has speech, mark it
-	if hasSpeechInPrepended && !m.hasSpeech {
-		m.hasSpeech = true
-		m.speechStartMs = 0 // Speech starts at the beginning of prepended audio
-	}
-
-	// Update lastAudioTime to now since we just received audio
-	m.lastAudioTime = time.Now()
-
-	// Reset speech duration tracking - we'll recalculate on next analysis
-	m.speechDurationMs = 0
-	m.silenceStartMs = 0
-
-	// Recalculate speech duration for all content
-	for i := 0; i < m.totalMs; i += m.frameMs {
-		frameIdx := (i / m.frameMs) * frameBytes
-		if frameIdx+frameBytes <= m.buffer.Len() {
-			frame := m.buffer.Bytes()[frameIdx : frameIdx+frameBytes]
-			if !m.isSilent(frame) {
-				m.speechDurationMs += m.frameMs
-			}
-		}
-	}
+	return math.Sqrt(sum / float64(n))
 }
 
 // SetSilenceLevel sets the amplitude threshold for silence detection.
@@ -540,24 +493,68 @@ func ConvertToDiscordFormat(input []byte, inSampleRate, inChannels int) ([]byte,
 	return output, nil
 }
 
-// ConvertFromDiscordFormat converts audio from Discord's format.
-// Useful for sending to STT services that may expect different formats.
+// ConvertFromDiscordFormat converts Discord's 48 kHz stereo to what speech to text takes. A rate
+// that divides 48 kHz (16 kHz) is low-passed before it is decimated; any other is interpolated.
 func ConvertFromDiscordFormat(input []byte, outSampleRate, outChannels int) ([]byte, error) {
-	output := input
-	channels := 2 // Discord is always stereo
-
-	// Resample to target rate if needed
-	if outSampleRate != 48000 {
-		output = Resample(output, 48000, outSampleRate, channels)
-		channels = 2 // Still stereo after resample
-	}
-
-	// Convert stereo to mono if needed
+	output, channels := input, 2
 	if outChannels == 1 {
-		output = StereoToMono(output)
+		output, channels = StereoToMono(output), 1
+	}
+	switch {
+	case outSampleRate == 48000:
+	case 48000%outSampleRate == 0:
+		output = decimate(output, 48000/outSampleRate, channels)
+	default:
+		output = Resample(output, 48000, outSampleRate, channels)
+	}
+	return output, nil
+}
+
+// decimate keeps one sample in factor, after a low-pass filter below the new Nyquist frequency:
+// without it, sound above that frequency folds back into the speech band as noise. The filter is
+// a windowed sinc (Blackman), 32 taps per factor, cut off at 90 % of the new Nyquist frequency.
+func decimate(input []byte, factor, channels int) []byte {
+	if factor <= 1 {
+		return input
+	}
+	half := 16 * factor
+	taps := make([]float64, 2*half+1)
+	cutoff := 0.9 * 0.5 / float64(factor) // cycles per input sample
+	var sum float64
+	for k := range taps {
+		x := float64(k - half)
+		sinc := 2 * cutoff
+		if x != 0 {
+			sinc = math.Sin(2*math.Pi*cutoff*x) / (math.Pi * x)
+		}
+		n := float64(k) / float64(len(taps)-1)
+		window := 0.42 - 0.5*math.Cos(2*math.Pi*n) + 0.08*math.Cos(4*math.Pi*n)
+		taps[k] = sinc * window
+		sum += taps[k]
+	}
+	for k := range taps {
+		taps[k] /= sum
 	}
 
-	return output, nil
+	frames := len(input) / (2 * channels)
+	outFrames := frames / factor
+	output := make([]byte, outFrames*2*channels)
+	for ch := 0; ch < channels; ch++ {
+		for i := 0; i < outFrames; i++ {
+			center := i * factor
+			var acc float64
+			for k, tap := range taps {
+				j := center + k - half
+				if j < 0 || j >= frames {
+					continue
+				}
+				acc += tap * float64(int16(binary.LittleEndian.Uint16(input[(j*channels+ch)*2:])))
+			}
+			v := int16(max(-32768, min(32767, math.Round(acc))))
+			binary.LittleEndian.PutUint16(output[(i*channels+ch)*2:], uint16(v))
+		}
+	}
+	return output
 }
 
 // WAVInfo contains parsed WAV file information.

@@ -9,18 +9,14 @@ import (
 	"polynux/disgoroq/logger"
 )
 
-// VoiceStateManager handles idle timeout and audio buffering during the pause
-// between AI responses. This allows the bot to buffer incoming audio while
-// waiting for the idle timeout to expire, so context is not lost during pauses.
+// VoiceStateManager holds the pause after each reply of the bot: what people say meanwhile stays
+// in their own buffers (see speakerTurn) and is transcribed once the pause is over.
 type VoiceStateManager struct {
 	// lastSpeechEnd tracks when the AI finished speaking
 	lastSpeechEnd time.Time
 
 	// idleTimeout is the duration to wait after speech ends before processing
 	idleTimeout time.Duration
-
-	// idleBuffer accumulates audio received during the idle period
-	idleBuffer []byte
 
 	// inIdle tracks whether we're currently in an idle timeout period
 	inIdle bool
@@ -31,10 +27,7 @@ type VoiceStateManager struct {
 
 // NewVoiceStateManager creates a new voice state manager with the specified idle timeout.
 func NewVoiceStateManager(idleTimeout time.Duration) *VoiceStateManager {
-	return &VoiceStateManager{
-		idleTimeout: idleTimeout,
-		idleBuffer:  make([]byte, 0, 4096), // Pre-allocate buffer for efficiency
-	}
+	return &VoiceStateManager{idleTimeout: idleTimeout}
 }
 
 // MarkSpeechEnd marks when the AI finishes speaking and starts the idle period.
@@ -74,70 +67,10 @@ func (m *VoiceStateManager) CanProcess() bool {
 	return elapsed >= m.idleTimeout
 }
 
-// ExitIdle exits the idle state without returning the buffer.
-// Use this when there's no idle buffer to process but we need to exit idle.
+// ExitIdle ends the pause.
 func (m *VoiceStateManager) ExitIdle() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	m.inIdle = false
-	m.idleBuffer = make([]byte, 0, 4096)
-}
-
-// BufferAudio adds audio data to the idle buffer during the idle period.
-// This audio will be transcribed after the idle timeout expires, preserving
-// context of what was said during the pause.
-func (m *VoiceStateManager) BufferAudio(audio []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if !m.inIdle {
-		// Not in idle period, should not buffer
-		logger.Debug("Attempted to buffer audio outside idle period, ignoring",
-			zap.Int("audio_bytes", len(audio)))
-		return
-	}
-
-	m.idleBuffer = append(m.idleBuffer, audio...)
-	logger.Debug("Buffered audio during idle period",
-		zap.Int("added_bytes", len(audio)),
-		zap.Int("total_buffered", len(m.idleBuffer)))
-}
-
-// GetIdleBuffer returns the buffered audio and clears the buffer.
-// This should be called when transitioning out of idle state to get
-// any audio that was spoken during the pause.
-func (m *VoiceStateManager) GetIdleBuffer() []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	buffer := m.idleBuffer
-	m.idleBuffer = make([]byte, 0, 4096) // Reset buffer with pre-allocated capacity
-
-	// Exit idle state
-	m.inIdle = false
-
-	// Only log if there was actual buffered audio
-	if len(buffer) > 0 {
-		logger.Info("Exiting idle state, returning buffered audio",
-			zap.Int("buffer_bytes", len(buffer)))
-	}
-
-	return buffer
-}
-
-// ClearIdleBuffer clears the idle buffer without returning it.
-// Use this to discard buffered audio without processing it.
-func (m *VoiceStateManager) ClearIdleBuffer() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if len(m.idleBuffer) > 0 {
-		logger.Debug("Clearing idle buffer",
-			zap.Int("discarded_bytes", len(m.idleBuffer)))
-	}
-
-	m.idleBuffer = make([]byte, 0, 4096)
 	m.inIdle = false
 }
 
@@ -154,14 +87,13 @@ func (m *VoiceStateManager) TimeSinceLastSpeech() time.Duration {
 	return time.Since(m.lastSpeechEnd)
 }
 
-// Reset clears all state, including the idle buffer and tracking.
+// Reset clears all state.
 // This should be called when leaving a voice channel or resetting conversation.
 func (m *VoiceStateManager) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.lastSpeechEnd = time.Time{}
-	m.idleBuffer = make([]byte, 0, 4096)
 	m.inIdle = false
 
 	logger.Info("Voice state manager reset")
