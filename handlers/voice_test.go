@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -37,42 +38,77 @@ const (
 	testSecondHuman = snowflake.ID(501)
 )
 
-// fakeUDP blocks in ReadPacket like a quiet voice socket. Close makes the pending and every
-// later read fail the way a closed socket does, until Reopen.
+// fakeSocket is one voice socket disgo dialled. A read on it blocks like a quiet socket until
+// it is closed or its read deadline passes.
+type fakeSocket struct {
+	mu        sync.Mutex
+	deadline  time.Time
+	closed    chan struct{}
+	closeOnce sync.Once
+	reads     atomic.Int32
+}
+
+func newFakeSocket() *fakeSocket { return &fakeSocket{closed: make(chan struct{})} }
+
+func (s *fakeSocket) close() { s.closeOnce.Do(func() { close(s.closed) }) }
+
+func (s *fakeSocket) read() (*voice.Packet, error) {
+	s.reads.Add(1)
+	s.mu.Lock()
+	deadline := s.deadline
+	s.mu.Unlock()
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case <-s.closed:
+		return nil, fmt.Errorf("failed to read packet: %w", net.ErrClosed)
+	case <-timeout:
+		return nil, fmt.Errorf("failed to read packet: %w", os.ErrDeadlineExceeded)
+	}
+}
+
+// fakeUDP is disgo's UDP connection: it reads and sets deadlines on the socket dialled last.
+// disgo dials a new socket on every voice READY, and closes the old one only on some
+// reconnect paths.
 type fakeUDP struct {
 	voice.UDPConn
-	mu     sync.Mutex
-	closed chan struct{}
-	reads  atomic.Int32
+	mu   sync.Mutex
+	sock *fakeSocket
 }
 
-func newFakeUDP() *fakeUDP { return &fakeUDP{closed: make(chan struct{})} }
+func newFakeUDP() *fakeUDP { return &fakeUDP{sock: newFakeSocket()} }
 
-func (u *fakeUDP) ReadPacket() (*voice.Packet, error) {
-	u.reads.Add(1)
-	u.mu.Lock()
-	closed := u.closed
-	u.mu.Unlock()
-	<-closed
-	return nil, fmt.Errorf("failed to read packet: %w", net.ErrClosed)
-}
-
-func (u *fakeUDP) Close() error {
+func (u *fakeUDP) socket() *fakeSocket {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	select {
-	case <-u.closed:
-	default:
-		close(u.closed)
-	}
+	return u.sock
+}
+
+func (u *fakeUDP) ReadPacket() (*voice.Packet, error) { return u.socket().read() }
+
+func (u *fakeUDP) SetReadDeadline(t time.Time) error {
+	sock := u.socket()
+	sock.mu.Lock()
+	defer sock.mu.Unlock()
+	sock.deadline = t
 	return nil
 }
 
-// Reopen is disgo dialling a fresh socket after a voice reconnect.
-func (u *fakeUDP) Reopen() {
+func (u *fakeUDP) Close() error {
+	u.socket().close()
+	return nil
+}
+
+// Redial is disgo dialling a fresh socket after a voice reconnect.
+func (u *fakeUDP) Redial() *fakeSocket {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.closed = make(chan struct{})
+	u.sock = newFakeSocket()
+	return u.sock
 }
 
 type readyGateway struct{ voice.Gateway }
@@ -275,7 +311,15 @@ func (vb *voiceBot) voiceStateUpdate(user, from, to snowflake.ID) {
 		},
 		OldVoiceState: state(from),
 	}
-	vb.events <- func() { vb.handler.HandleVoiceStateUpdate(e) }
+	vb.events <- func() {
+		// disgo's gateway handler updates the cache before it dispatches the event.
+		if to == 0 {
+			vb.client.Caches.RemoveVoiceState(testGuild, user)
+		} else {
+			vb.client.Caches.AddVoiceState(e.VoiceState)
+		}
+		vb.handler.HandleVoiceStateUpdate(e)
+	}
 }
 
 // discordAnswersTheJoin sends the voice server update Discord sends once the bot has asked
@@ -349,26 +393,60 @@ func TestAFailedJoinLeavesTheVoiceChannel(t *testing.T) {
 	}
 }
 
-func TestAMovedBotKeepsListeningInItsNewChannel(t *testing.T) {
+func joinedVoiceBot(t *testing.T) *voiceBot {
+	t.Helper()
 	vb := newVoiceBot(t, false)
 	vb.voiceStateUpdate(testHuman, 0, testAutoJoin)
 	vb.discordAnswersTheJoin(t)
 	eventually(t, "the bot is in the auto-join channel", func() bool {
 		return vb.orch.IsConnected(testGuild.String())
 	})
+	return vb
+}
+
+func TestAMovedBotKeepsListeningInItsNewChannel(t *testing.T) {
+	vb := joinedVoiceBot(t)
 	udp := vb.voice.conn(t, 0).udp
-	eventually(t, "the audio listener reads", func() bool { return udp.reads.Load() >= 1 })
+	eventually(t, "the audio listener reads", func() bool { return udp.socket().reads.Load() >= 1 })
 
 	// Someone drags the bot to another channel: Discord reports its new channel, and disgo
 	// closes the voice socket and dials a new one.
 	vb.voiceStateUpdate(testBot, testAutoJoin, testOtherVoice)
 	_ = udp.Close()
 	time.Sleep(50 * time.Millisecond)
-	udp.Reopen()
+	fresh := udp.Redial()
 
 	eventually(t, "the bot's session follows it", func() bool {
 		channel, ok := vb.orch.GetManager().ChannelID(testGuild.String())
 		return ok && channel == testOtherVoice.String()
 	})
-	eventually(t, "the audio listener reads the new socket", func() bool { return udp.reads.Load() >= 2 })
+	eventually(t, "the audio listener reads the new socket", func() bool { return fresh.reads.Load() >= 1 })
+}
+
+func TestTheListenerReadsASocketRedialedWithoutClosingTheOld(t *testing.T) {
+	vb := joinedVoiceBot(t)
+	udp := vb.voice.conn(t, 0).udp
+	eventually(t, "the audio listener reads", func() bool { return udp.socket().reads.Load() >= 1 })
+
+	fresh := udp.Redial()
+
+	eventually(t, "the audio listener reads the new socket", func() bool { return fresh.reads.Load() >= 1 })
+}
+
+func TestALeaveDuringTheJoinIsNotLost(t *testing.T) {
+	vb := newVoiceBot(t, false)
+	vb.voiceStateUpdate(testHuman, 0, testAutoJoin)
+	eventually(t, "the bot asks Discord for the channel", func() bool { return vb.voice.createdCount() >= 1 })
+
+	vb.voiceStateUpdate(testHuman, testAutoJoin, 0)
+	vb.discordAnswersTheJoin(t)
+
+	select {
+	case <-vb.voice.conn(t, 0).closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the bot stays in the channel everyone left during its join")
+	}
+	eventually(t, "the bot counts itself out of voice", func() bool {
+		return !vb.orch.IsConnected(testGuild.String())
+	})
 }

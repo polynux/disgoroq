@@ -108,6 +108,12 @@ func (h *VoiceHandler) HandleVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 						zap.String("guild_id", guildID),
 						zap.String("channel_id", autoJoinChannel),
 						zap.Error(err))
+				case h.humansIn(e.VoiceState.GuildID, autoJoinChannel) == 0:
+					// Everyone left during the join, and their leave found no session to end.
+					logger.Info("Leaving voice channel emptied during the join",
+						zap.String("guild_id", guildID),
+						zap.String("channel_id", autoJoinChannel))
+					_ = h.orchestrator.LeaveVoice(guildID)
 				}
 			}()
 		}
@@ -157,20 +163,7 @@ func (h *VoiceHandler) maybeLeaveEmptyChannel(e *events.GuildVoiceStateUpdate) {
 		return
 	}
 
-	humansRemaining := 0
-	for state := range h.client.Caches.VoiceStates(guildID) {
-		if state.ChannelID == nil || state.ChannelID.String() != botChannel {
-			continue
-		}
-		if state.UserID == h.client.ID() {
-			continue
-		}
-		if member, ok := h.client.Caches.Member(guildID, state.UserID); ok && member.User.Bot {
-			continue
-		}
-		humansRemaining++
-	}
-
+	humansRemaining := h.humansIn(guildID, botChannel)
 	if humansRemaining > 0 {
 		logger.Debug("Voice channel still has active users",
 			zap.String("guild_id", guildID.String()),
@@ -189,6 +182,24 @@ func (h *VoiceHandler) maybeLeaveEmptyChannel(e *events.GuildVoiceStateUpdate) {
 			zap.String("channel_id", botChannel),
 			zap.Error(err))
 	}
+}
+
+// humansIn counts the people, bots aside, in a voice channel of the guild.
+func (h *VoiceHandler) humansIn(guildID snowflake.ID, channelID string) int {
+	humans := 0
+	for state := range h.client.Caches.VoiceStates(guildID) {
+		if state.ChannelID == nil || state.ChannelID.String() != channelID {
+			continue
+		}
+		if state.UserID == h.client.ID() {
+			continue
+		}
+		if member, ok := h.client.Caches.Member(guildID, state.UserID); ok && member.User.Bot {
+			continue
+		}
+		humans++
+	}
+	return humans
 }
 
 // findDefaultTextChannel finds a suitable text channel for fallback messages.

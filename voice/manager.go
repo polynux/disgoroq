@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -354,6 +355,9 @@ func (m *Manager) GetVoiceConnection(guildID string) (voice.Conn, error) {
 }
 
 // listenForAudio handles incoming audio from a voice connection.
+// udpReadWait bounds each voice socket read, so the listener notices a socket disgo replaced.
+const udpReadWait = 500 * time.Millisecond
+
 func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *VoiceSession) {
 	logger.Info("Starting audio listener for guild", zap.String("guild_id", guildID))
 
@@ -376,8 +380,17 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *Voice
 
 	// Listen for UDP packets
 	for {
+		// A short deadline lets each read pick up the socket disgo dialled last: it dials a new
+		// one on every voice READY, and closes the old one only on some reconnect paths.
+		_ = conn.UDP().SetReadDeadline(time.Now().Add(udpReadWait))
 		packet, err := conn.UDP().ReadPacket()
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				if !m.stillListening(guildID, session, conn) {
+					return
+				}
+				continue
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				// disgo closes the socket when the bot leaves, and also when it reconnects
 				// (the bot was moved, the voice server changed), then dials a new one.
@@ -469,15 +482,12 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 	default:
 	}
 
-	m.mu.RLock()
-	session, exists := m.sessions[guildID]
-	m.mu.RUnlock()
-
+	channelID, exists := m.ChannelID(guildID)
 	if !exists {
 		logger.Error("PlayAudio: no session found", zap.String("guild_id", guildID))
 		return ErrNotConnected
 	}
-	logger.Info("PlayAudio: session found", zap.String("guild_id", guildID), zap.String("channel_id", session.ChannelID))
+	logger.Info("PlayAudio: session found", zap.String("guild_id", guildID), zap.String("channel_id", channelID))
 
 	logger.Info("PlayAudio: getting voice connection", zap.String("guild_id", guildID))
 	conn, err := m.GetVoiceConnection(guildID)
