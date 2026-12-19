@@ -28,7 +28,7 @@ import (
 type Manager struct {
 	client    *bot.Client
 	sessions  map[string]*VoiceSession // guildID -> session
-	joining   map[string]bool          // guilds whose join is under way
+	joining   map[string]*pendingJoin  // guildID -> join under way
 	mu        sync.RWMutex
 	onJoin    func(guildID, channelID string)
 	onLeave   func(guildID string)
@@ -70,7 +70,7 @@ func NewManager(client *bot.Client, cfg config.VoiceConfig) *Manager {
 	return &Manager{
 		client:             client,
 		sessions:           make(map[string]*VoiceSession),
-		joining:            make(map[string]bool),
+		joining:            make(map[string]*pendingJoin),
 		opusDecoders:       make(map[string]*OpusDecodeSession),
 		streamBufferSizeMs: streamBufferSizeMs,
 		audioFrameDuration: frameDuration,
@@ -78,8 +78,14 @@ func NewManager(client *bot.Client, cfg config.VoiceConfig) *Manager {
 	}
 }
 
+// pendingJoin is a join under way: LeaveVoice cancels it.
+type pendingJoin struct {
+	channelID string
+	cancel    context.CancelFunc
+}
+
 // JoinVoice connects the bot to a voice channel in a guild. A join already under way for
-// the guild makes it return ErrAlreadyConnected.
+// the guild makes it return ErrAlreadyConnected; a LeaveVoice meanwhile, ErrJoinCancelled.
 //
 // m.mu is held only around the bookkeeping: opening the connection waits for Discord's voice
 // events, and the handlers of those events read this manager.
@@ -94,7 +100,7 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 	}
 
 	m.mu.Lock()
-	if m.joining[guildID] {
+	if m.joining[guildID] != nil {
 		m.mu.Unlock()
 		return ErrAlreadyConnected
 	}
@@ -109,7 +115,9 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 			zap.String("new_channel", channelID))
 		_ = m.leaveVoiceLocked(ctx, guildID)
 	}
-	m.joining[guildID] = true
+	joinCtx, cancelJoin := context.WithCancel(ctx)
+	defer cancelJoin()
+	m.joining[guildID] = &pendingJoin{channelID: channelID, cancel: cancelJoin}
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -131,7 +139,10 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 	conn := m.client.VoiceManager.CreateConn(guildSnowflake)
 
 	// Open voice connection (selfMute=false, selfDeaf=false)
-	if err := conn.Open(ctx, channelSnowflake, false, false); err != nil {
+	if err := conn.Open(joinCtx, channelSnowflake, false, false); err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			err = ErrJoinCancelled
+		}
 		logger.Error("Failed to join voice channel",
 			zap.String("guild_id", guildID),
 			zap.String("channel_id", channelID),
@@ -154,6 +165,9 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 			break
 		}
 		select {
+		case <-joinCtx.Done():
+			conn.Close(context.Background())
+			return ErrJoinCancelled
 		case <-readyCtx.Done():
 			logger.Error("Timeout waiting for voice gateway ready",
 				zap.String("guild_id", guildID),
@@ -176,7 +190,12 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 	logger.Debug("Waiting for DAVE key exchange",
 		zap.String("guild_id", guildID),
 		zap.Duration("delay", daveSetupDelay))
-	time.Sleep(daveSetupDelay)
+	select {
+	case <-joinCtx.Done():
+		conn.Close(context.Background())
+		return ErrJoinCancelled
+	case <-time.After(daveSetupDelay):
+	}
 
 	// Create new voice session
 	session := &VoiceSession{
@@ -187,6 +206,12 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 		AudioBuffer:   NewAudioBuffer(8192, 48000, 2), // 48kHz, stereo
 	}
 	m.mu.Lock()
+	if joinCtx.Err() != nil {
+		// Left while the join was ending.
+		m.mu.Unlock()
+		conn.Close(context.Background())
+		return ErrJoinCancelled
+	}
 	m.sessions[guildID] = session
 	m.mu.Unlock()
 
@@ -209,6 +234,13 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 func (m *Manager) LeaveVoice(ctx context.Context, guildID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, inVoice := m.sessions[guildID]; !inVoice {
+		if join := m.joining[guildID]; join != nil {
+			logger.Info("Cancelling voice join", zap.String("guild_id", guildID))
+			join.cancel()
+			return nil
+		}
+	}
 	return m.leaveVoiceLocked(ctx, guildID)
 }
 
@@ -267,6 +299,19 @@ func (m *Manager) ChannelID(guildID string) (string, bool) {
 		return "", false
 	}
 	return session.ChannelID, true
+}
+
+// TargetChannel returns the voice channel the bot is in or joining for a guild.
+func (m *Manager) TargetChannel(guildID string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if session, exists := m.sessions[guildID]; exists {
+		return session.ChannelID, true
+	}
+	if join := m.joining[guildID]; join != nil {
+		return join.channelID, true
+	}
+	return "", false
 }
 
 // FollowMove records that the bot is now in channelID, after someone moved it: disgo

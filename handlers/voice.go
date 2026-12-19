@@ -103,17 +103,14 @@ func (h *VoiceHandler) HandleVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 				switch {
 				case errors.Is(err, voice.ErrAlreadyConnected):
 					// Someone else's arrival started the join.
+				case errors.Is(err, voice.ErrJoinCancelled):
+					logger.Info("Auto-join cancelled: the channel emptied during the join",
+						zap.String("guild_id", guildID))
 				case err != nil:
 					logger.Error("Failed to auto-join voice channel",
 						zap.String("guild_id", guildID),
 						zap.String("channel_id", autoJoinChannel),
 						zap.Error(err))
-				case h.humansIn(e.VoiceState.GuildID, autoJoinChannel) == 0:
-					// Everyone left during the join, and their leave found no session to end.
-					logger.Info("Leaving voice channel emptied during the join",
-						zap.String("guild_id", guildID),
-						zap.String("channel_id", autoJoinChannel))
-					_ = h.orchestrator.LeaveVoice(guildID)
 				}
 			}()
 		}
@@ -147,12 +144,8 @@ func (h *VoiceHandler) handleBotVoiceStateUpdate(e *events.GuildVoiceStateUpdate
 func (h *VoiceHandler) maybeLeaveEmptyChannel(e *events.GuildVoiceStateUpdate) {
 	guildID := e.VoiceState.GuildID
 
-	// Check if we're connected
-	if !h.orchestrator.IsConnected(guildID.String()) {
-		return
-	}
-
-	botChannel, exists := h.orchestrator.GetManager().ChannelID(guildID.String())
+	// The channel the bot is in, or joining: a leave during the join cancels it.
+	botChannel, exists := h.orchestrator.GetManager().TargetChannel(guildID.String())
 	if !exists {
 		return
 	}

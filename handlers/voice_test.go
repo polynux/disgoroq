@@ -450,3 +450,40 @@ func TestALeaveDuringTheJoinIsNotLost(t *testing.T) {
 		return !vb.orch.IsConnected(testGuild.String())
 	})
 }
+
+func TestALeaveCommandDuringTheJoinCancelsIt(t *testing.T) {
+	vb := newVoiceBot(t, false)
+	vb.voiceStateUpdate(testHuman, 0, testAutoJoin)
+	eventually(t, "the bot asks Discord for the channel", func() bool { return vb.voice.createdCount() >= 1 })
+
+	if err := vb.orch.LeaveVoice(testGuild.String()); err != nil {
+		t.Fatalf("LeaveVoice() during the join = %v", err)
+	}
+
+	select {
+	case <-vb.voice.conn(t, 0).closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join went on after /voice leave")
+	}
+	vb.discordAnswersTheJoin(t)
+	time.Sleep(700 * time.Millisecond)
+	if vb.orch.IsConnected(testGuild.String()) {
+		t.Fatal("the bot joined after /voice leave")
+	}
+}
+
+func TestTheAudioListenerStopsAfterALeave(t *testing.T) {
+	vb := joinedVoiceBot(t)
+	sock := vb.voice.conn(t, 0).udp.socket()
+	eventually(t, "the audio listener reads", func() bool { return sock.reads.Load() >= 1 })
+
+	if err := vb.orch.LeaveVoice(testGuild.String()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := sock.reads.Load()
+	time.Sleep(800 * time.Millisecond)
+	if after := sock.reads.Load(); after != before {
+		t.Fatalf("the listener read the closed socket %d more times after the leave", after-before)
+	}
+}

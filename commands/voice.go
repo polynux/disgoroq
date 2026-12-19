@@ -311,7 +311,7 @@ func (vc *VoiceCommands) handleLeave(e *events.ApplicationCommandInteractionCrea
 	}
 	guildIDStr := guildID.String()
 
-	if !vc.orchestrator.IsConnected(guildIDStr) {
+	if _, inOrJoining := vc.orchestrator.GetManager().TargetChannel(guildIDStr); !inOrJoining {
 		vc.respond(e, "🔇 I'm not in a voice channel.")
 		return
 	}
