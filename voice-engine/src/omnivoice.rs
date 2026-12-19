@@ -537,7 +537,13 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         omni: Omni,
     }
 
-    fn fake(port: u16) -> Fake {
+    fn fake() -> Fake {
+        // A port the system just handed out, so leftover servers cannot answer for this one.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake.py");
         std::fs::write(&script, FAKE_SERVER).unwrap();
@@ -599,7 +605,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[tokio::test]
     async fn the_server_runs_from_prepare_to_release() {
-        let f = fake(18_961);
+        let f = fake();
         assert!(!f.omni.is_running().await);
         f.omni.prepare("mia").await.unwrap();
         assert!(f.omni.is_running().await);
@@ -616,13 +622,13 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert_eq!(f.requests().len(), 2);
         f.omni.release().await;
         assert!(!f.omni.is_running().await);
-        let down = reqwest::get("http://127.0.0.1:18961/health").await;
+        let down = reqwest::get(f.omni.url("/health")).await;
         assert!(down.is_err(), "the server still answers after release");
     }
 
     #[tokio::test]
     async fn a_reply_streams_piece_by_piece_the_first_with_fewer_steps() {
-        let f = fake(18_962);
+        let f = fake();
         let (bytes, errors) = f
             .speak("Salut tout le monde ! Ça va bien ? Moi je suis fatiguée.")
             .await;
@@ -646,7 +652,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[tokio::test]
     async fn a_piece_without_audio_is_an_error() {
-        let f = fake(18_963);
+        let f = fake();
         let (_, errors) = f.speak("silence").await;
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("no audio"), "{errors:?}");
@@ -655,7 +661,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[tokio::test]
     async fn a_server_that_dies_at_start_is_reported() {
-        let f = fake(18_964);
+        let f = fake();
         let dies = f.dir.path().join("dies");
         std::fs::write(&dies, "#!/bin/sh\nexit 3\n").unwrap();
         std::fs::set_permissions(&dies, std::os::unix::fs::PermissionsExt::from_mode(0o755))
