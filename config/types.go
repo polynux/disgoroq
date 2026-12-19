@@ -378,7 +378,9 @@ func DefaultConfig() *Config {
 			TriggerWords:  []string{"feun", "feunboy"},
 		},
 		Voice: VoiceConfig{
-			Enabled: false,
+			Enabled:         false,
+			ReplyGapMs:      DefaultReplyGapMs,
+			ReplyCooldownMs: DefaultReplyCooldownMs,
 			TTS: TTSConfig{
 				Endpoint:       "http://127.0.0.1:8890",
 				TimeoutMs:      30000,

@@ -11,7 +11,17 @@ type VoiceConfig struct {
 	IdleTimeoutMs         int         `yaml:"idle_timeout_ms"`          // Idle timeout between AI speech and next voice processing (ms)
 	VoiceContextMaxLength int         `yaml:"voice_context_max_length"` // Maximum messages in voice conversation history
 	VoiceSystemPrompt     string      `yaml:"voice_system_prompt"`      // Separate system prompt for voice mode
+	// ReplyGapMs is how long nobody may have spoken before the bot says a prepared reply (ms).
+	ReplyGapMs int `yaml:"reply_gap_ms"`
+	// ReplyCooldownMs is the least time from the end of one reply to the start of the next (ms).
+	ReplyCooldownMs int `yaml:"reply_cooldown_ms"`
 }
+
+// Default reply timings: a pause in the talk, and a breather between two replies.
+const (
+	DefaultReplyGapMs      = 1200
+	DefaultReplyCooldownMs = 8000
+)
 
 // TTSConfig configures the voice engine client (voice-engine/, see docs/voice-engine.md).
 type TTSConfig struct {
@@ -86,7 +96,9 @@ func GetVoiceConfigDefaults() VoiceConfig {
 			StreamBufferSize: 200, // Pre-buffer 200ms before playing
 		},
 		IdleTimeoutMs:         3000, // 3 seconds between AI speech and next voice processing
-		VoiceContextMaxLength: 10,   // Keep last 10 messages in voice conversation history
+		ReplyGapMs:            DefaultReplyGapMs,
+		ReplyCooldownMs:       DefaultReplyCooldownMs,
+		VoiceContextMaxLength: 10, // Keep last 10 messages in voice conversation history
 		VoiceSystemPrompt:     "Tu es en conversation vocale. Réponds de manière concise et naturelle, comme dans une vraie conversation. Évite les réponses trop longues.",
 	}
 }

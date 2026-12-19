@@ -27,7 +27,7 @@ type Orchestrator struct {
 	manager           *Manager
 	sttClient         STTClient
 	ttsClient         TTSClient
-	aiService         *ai.Service
+	aiService         voiceChat
 	memoryService     memory.Service
 	contextBuilder    *ai.ContextBuilder
 	client            *bot.Client
@@ -43,9 +43,17 @@ type Orchestrator struct {
 	// Callbacks
 	onStateChange func(guildID string, oldState, newState AgentState)
 
+	// playAudio plays a reply's whole audio: Manager.PlayAudio.
+	playAudio func(ctx context.Context, guildID string, pcm []byte, sampleRate int) error
+
 	// voiceResourcesMu orders the engine's voice prepares and releases: join and leave
 	// callbacks run on goroutines of their own.
 	voiceResourcesMu sync.Mutex
+}
+
+// voiceChat answers a voice turn: the bot's *ai.Service.
+type voiceChat interface {
+	Chat(ctx context.Context, req *ai.ChatRequest) (*ai.ChatResponse, error)
 }
 
 // Repository defines the interface for voice-related database operations.
@@ -76,6 +84,13 @@ type VoiceConversation struct {
 
 	// SilenceCheckCancel cancels the silence checking goroutine
 	SilenceCheckCancel context.CancelFunc
+
+	// lastSpeechAt is when anyone last spoke, lastReplyEnd when the bot last finished speaking,
+	// and speechWhilePreparingMs how much people have said since the current reply's turn was
+	// taken: enough of it drops the reply (see awaitReplySlot).
+	lastSpeechAt           time.Time
+	lastReplyEnd           time.Time
+	speechWhilePreparingMs int
 
 	mu         sync.Mutex
 	processing bool
@@ -168,6 +183,8 @@ func NewOrchestrator(cfg OrchestratorConfig) *Orchestrator {
 		config:            cfg.VoiceConfig,
 		sessions:          make(map[string]*VoiceConversation),
 	}
+
+	o.playAudio = o.manager.PlayAudio
 
 	// Set up audio callback
 	o.manager.OnSpeak(o.handleAudio)
@@ -388,36 +405,138 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 		return o.manager.SendTextFallback(context.Background(), guildID, "Euh... je n'ai rien à dire...")
 	}
 
-	response.Content = utils.NormalizeBotText(response.Content)
-
-	// Add bot response to voice history
-	conv.History.AddMessage(botID, "Bot", response.Content, true)
-
-	// Buffer response for memory
-	if o.memoryService != nil {
-		go func() {
-			input := memory.BufferMessageInput{
-				UserID:     botID,
-				GuildID:    guildID,
-				AuthorName: "Bot",
-				Content:    response.Content,
-				Timestamp:  time.Now(),
-			}
-			if err := o.memoryService.BufferMessage(context.Background(), input); err != nil {
-				logger.Warn("Failed to buffer voice response", zap.Error(err))
-			}
-		}()
-	}
-
-	// Update last activity
-	conv.LastActivity = time.Now()
-
-	// Speak the response
-	logger.Info("Starting TTS for voice response",
+	reply := utils.NormalizeBotText(response.Content)
+	logger.Info("Preparing voice response",
 		zap.String("guild_id", guildID),
-		zap.String("text", truncateText(response.Content, 100)))
+		zap.String("text", truncateText(reply, 100)))
+	return o.sayWhenQuiet(ctx, guildID, conv, botID, reply)
+}
 
-	return o.Speak(ctx, guildID, response.Content)
+// Waiting for a quiet channel: how often it is checked, and when a reply is given up.
+const (
+	replySlotPoll = 50 * time.Millisecond
+	replyMaxWait  = 30 * time.Second
+)
+
+// sayWhenQuiet generates the reply's whole audio, then plays it once the channel is quiet (see
+// awaitReplySlot). A reply people talked over is dropped, from the history too: the next turn
+// answers what they said as well.
+func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *VoiceConversation, botID, reply string) error {
+	ttsText := o.limitTTSText(SpeechText(reply))
+	if ttsText == "" {
+		o.rememberReply(guildID, conv, botID, reply)
+		return nil
+	}
+	ttsCtx, ttsCancel := context.WithTimeout(ctx, 60*time.Second)
+	audio, err := o.ttsClient.Generate(ttsCtx, o.ttsRequest(ttsText))
+	ttsCancel()
+	if err != nil {
+		logger.Error("TTS generation failed",
+			zap.Error(err),
+			zap.String("guild_id", guildID),
+			zap.String("text", truncateText(reply, 50)))
+		o.rememberReply(guildID, conv, botID, reply)
+		o.sendTTSFallback(guildID, reply)
+		return fmt.Errorf("TTS generation failed: %w", err)
+	}
+	if !o.awaitReplySlot(ctx, conv) {
+		logger.Info("Voice reply dropped: people spoke while it was prepared",
+			zap.String("guild_id", guildID),
+			zap.String("text", truncateText(reply, 50)))
+		return nil
+	}
+	o.rememberReply(guildID, conv, botID, reply)
+	return o.playReply(ctx, guildID, reply, audio)
+}
+
+// awaitReplySlot waits until a prepared reply may play: nobody has spoken for the reply gap,
+// and the cooldown since the bot's last reply is over. It returns false, and the reply is
+// dropped, once people have said VADSpeechMinMs of speech since its turn was taken, or after
+// replyMaxWait. The timings are read live.
+func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversation) bool {
+	live := o.configRuntime.Current().Voice
+	gap := time.Duration(live.ReplyGapMs) * time.Millisecond
+	cooldown := time.Duration(live.ReplyCooldownMs) * time.Millisecond
+	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
+	giveUp := time.After(replyMaxWait)
+	ticker := time.NewTicker(replySlotPoll)
+	defer ticker.Stop()
+	for {
+		conv.mu.Lock()
+		talkedOver := conv.speechWhilePreparingMs >= speechMinMs
+		quiet := time.Since(conv.lastSpeechAt) >= gap
+		rested := time.Since(conv.lastReplyEnd) >= cooldown
+		conv.mu.Unlock()
+		switch {
+		case talkedOver:
+			return false
+		case quiet && rested:
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-giveUp:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// rememberReply adds what the bot said to the voice history and to memory.
+func (o *Orchestrator) rememberReply(guildID string, conv *VoiceConversation, botID, reply string) {
+	conv.History.AddMessage(botID, "Bot", reply, true)
+	if o.memoryService == nil {
+		return
+	}
+	go func() {
+		input := memory.BufferMessageInput{
+			UserID:     botID,
+			GuildID:    guildID,
+			AuthorName: "Bot",
+			Content:    reply,
+			Timestamp:  time.Now(),
+		}
+		if err := o.memoryService.BufferMessage(context.Background(), input); err != nil {
+			logger.Warn("Failed to buffer voice response", zap.Error(err))
+		}
+	}()
+}
+
+// playReply plays a prepared reply's audio, and posts its text with AlwaysSendText.
+func (o *Orchestrator) playReply(ctx context.Context, guildID, text string, audio []byte) error {
+	o.transitionState(guildID, StateSpeaking)
+	defer o.endSpeech(guildID)
+	if o.config.TTS.AlwaysSendText {
+		if err := o.manager.SendTextFallback(context.Background(), guildID, text); err != nil {
+			logger.Warn("Failed to send text fallback",
+				zap.String("guild_id", guildID),
+				zap.Error(err))
+		}
+	}
+	if err := o.playAudio(ctx, guildID, audio, o.config.TTS.SampleRate); err != nil {
+		logger.Error("Failed to play audio",
+			zap.Error(err),
+			zap.String("guild_id", guildID))
+		o.sendTTSFallback(guildID, text)
+		return fmt.Errorf("audio playback failed: %w", err)
+	}
+	return nil
+}
+
+// endSpeech returns to listening once the bot has spoken, and starts the pause after a reply.
+func (o *Orchestrator) endSpeech(guildID string) {
+	o.transitionState(guildID, StateListening)
+	o.sessionsMu.RLock()
+	conv, exists := o.sessions[guildID]
+	o.sessionsMu.RUnlock()
+	if !exists {
+		return
+	}
+	conv.StateManager.MarkSpeechEnd()
+	conv.mu.Lock()
+	conv.lastReplyEnd = time.Now()
+	conv.mu.Unlock()
 }
 
 // SpeakReply says a reply the bot typed in a text channel, when that channel belongs to the
@@ -470,16 +589,7 @@ func (o *Orchestrator) speak(ctx context.Context, guildID, text string, sendText
 
 	// Update state to speaking
 	o.transitionState(guildID, StateSpeaking)
-	defer func() {
-		o.transitionState(guildID, StateListening)
-
-		// Mark speech end and start idle timeout
-		o.sessionsMu.RLock()
-		if conv, exists := o.sessions[guildID]; exists {
-			conv.StateManager.MarkSpeechEnd()
-		}
-		o.sessionsMu.RUnlock()
-	}()
+	defer o.endSpeech(guildID)
 
 	// Send text to chat first if AlwaysSendText is enabled
 	if sendText && o.config.TTS.AlwaysSendText {
@@ -609,16 +719,27 @@ func (o *Orchestrator) handleAudio(guildID string, ssrc uint32, userID string, a
 	conv.mu.Lock()
 	defer conv.mu.Unlock()
 
-	// While the bot thinks or speaks, nobody is heard.
-	if conv.State != StateListening {
+	// While the bot speaks, nobody is heard. While it prepares a reply, people are heard for
+	// their next turn, and what they say counts against the reply (see awaitReplySlot).
+	if conv.State != StateListening && conv.State != StateThinking {
 		return
 	}
 	turn := o.speaker(conv, ssrc)
 	if userID != "" {
 		turn.userID = userID
 	}
+	spokenBefore := turn.audio.SpeechDuration()
 	turn.audio.AddFrame(audio)
 	conv.LastActivity = time.Now()
+	if spoken := turn.audio.SpeechDuration() - spokenBefore; spoken > 0 {
+		conv.lastSpeechAt = conv.LastActivity
+		if conv.State == StateThinking {
+			conv.speechWhilePreparingMs += spoken
+		}
+	}
+	if conv.State == StateThinking {
+		return
+	}
 
 	// In the pause after a reply, speech is kept for later.
 	if conv.StateManager.IsInIdle() {
@@ -672,10 +793,18 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 	conv.mu.Lock()
 	turn, ok := conv.speakers[ssrc]
 	delete(conv.speakers, ssrc)
+	conv.speechWhilePreparingMs = 0
 	conv.mu.Unlock()
 	if !ok {
 		return
 	}
+	// From here to the reply, what people say is kept for the next turn and can drop the reply.
+	o.transitionState(guildID, StateThinking)
+	defer func() {
+		if o.GetState(guildID) == StateThinking {
+			o.transitionState(guildID, StateListening)
+		}
+	}()
 	audio := turn.audio.GetTrimmedAudio()
 	userID := turn.userID
 
@@ -706,8 +835,8 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 		return
 	}
 
-	// Transcribe with timeout (60s total for STT + AI + TTS)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// One bound for the whole turn: STT, AI, TTS, the wait for a quiet channel and playback.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	text, err := o.sttClient.Transcribe(ctx, sttAudio)

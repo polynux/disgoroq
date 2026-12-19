@@ -583,6 +583,9 @@ func (c *VoiceConfig) validate() error {
 	if c.Audio.Channels <= 0 {
 		return fmt.Errorf("voice.audio.channels must be positive")
 	}
+	if c.ReplyGapMs < 0 || c.ReplyCooldownMs < 0 {
+		return fmt.Errorf("voice.reply_gap_ms and voice.reply_cooldown_ms cannot be negative")
+	}
 	if c.Audio.VADSilenceMs < 0 || c.Audio.VADSpeechMinMs < 0 || c.Audio.VADMaxDurationMs < 0 {
 		return fmt.Errorf("voice audio VAD timings cannot be negative")
 	}
