@@ -94,7 +94,7 @@ func Resample(input []byte, inRate, outRate, channels int) []byte {
 				s2 := int16(binary.LittleEndian.Uint16(input[idx2:]))
 
 				// Interpolate
-				result := s1 + int16(float64(s2-s1)*frac)
+				result := int16(float64(s1) + float64(int32(s2)-int32(s1))*frac)
 
 				// Write to output at correct position for this channel
 				outIdx := (i*channels + ch) * 2

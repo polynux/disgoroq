@@ -460,37 +460,20 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 		zap.String("guild_id", guildID),
 		zap.Int("frame_count", len(opusFrames)))
 
-	// Send Opus frames with proper timing (20ms per frame)
-	// Discord expects frames at 20ms intervals for smooth playback
-	frameDuration := m.audioFrameDuration
-	writer := conn.UDP()
-
-	for i, opusFrame := range opusFrames {
-		select {
-		case <-ctx.Done():
-			m.SetState(guildID, StateListening)
-			return ErrContextCanceled
-		default:
-			// Write raw Opus frame to UDP
-			if _, err := writer.Write(opusFrame); err != nil {
-				logger.Error("Failed to write Opus frame",
-					zap.String("guild_id", guildID),
-					zap.Int("frame", i),
-					zap.Error(err))
-				continue
-			}
-
-			// Wait for frame duration before sending next frame
-			// Skip waiting after the last frame
-			if i < len(opusFrames)-1 {
-				time.Sleep(frameDuration)
-			}
-		}
+	queued := make(chan []byte, len(opusFrames))
+	for _, frame := range opusFrames {
+		queued <- frame
+	}
+	close(queued)
+	sent, err := sendPaced(ctx, guildID, conn.UDP(), queued, 0, m.audioFrameDuration)
+	if err != nil {
+		m.SetState(guildID, StateListening)
+		return ErrContextCanceled
 	}
 
 	logger.Info("Finished sending audio",
 		zap.String("guild_id", guildID),
-		zap.Int("frames_sent", len(opusFrames)))
+		zap.Int("frames_sent", sent))
 
 	// Return to listening state
 	m.SetState(guildID, StateListening)
@@ -595,115 +578,62 @@ func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStre
 			preBufferFrames = 1
 		}
 	}
-	var preBuffer [][]byte
 
-	// Stream processing
-	writer := conn.UDP()
-	frameDuration := m.audioFrameDuration
-	totalFrames := 0
-	preBufferCount := 0
-
-	// A stream that fails mid-reply still plays what came, then reports the error so that the
-	// caller can fall back to text.
+	// The chunks become whole frames here, while sendPaced plays them on its clock. A stream that
+	// fails mid-reply still plays what came, then reports the error so that the caller can fall
+	// back to text.
+	frames := make(chan []byte, 256)
 	var streamErr error
-	for chunk := range audioStream {
-		if chunk.Err != nil {
-			logger.Error("Stream error",
-				zap.String("guild_id", guildID),
-				zap.Error(chunk.Err))
-			streamErr = chunk.Err
-			break
-		}
-
-		// Convert PCM chunk to Discord format (48kHz stereo)
-		converted, err := ConvertToDiscordFormat(chunk.Data, chunk.SampleRate, 1) // assuming mono
-		if err != nil {
-			logger.Error("Failed to convert audio",
-				zap.String("guild_id", guildID),
-				zap.Error(err))
-			continue
-		}
-
-		// Encode to Opus
-		opusFrames, err := encoder.Encode(converted)
-		if err != nil {
-			logger.Error("Failed to encode Opus",
-				zap.String("guild_id", guildID),
-				zap.Error(err))
-			continue
-		}
-
-		// Pre-buffer first few frames for smoother start
-		if preBufferCount < preBufferFrames {
-			preBuffer = append(preBuffer, opusFrames...)
-			preBufferCount += len(opusFrames)
-			continue
-		}
-
-		// Send pre-buffered frames first (only once)
-		if len(preBuffer) > 0 {
-			for i, frame := range preBuffer {
-				select {
-				case <-ctx.Done():
-					m.SetState(guildID, StateListening)
-					return ctx.Err()
-				default:
-					if _, err := writer.Write(frame); err != nil {
-						logger.Error("Failed to write pre-buffer frame",
-							zap.String("guild_id", guildID),
-							zap.Error(err))
-					}
-					if i < len(preBuffer)-1 {
-						time.Sleep(frameDuration)
-					}
-				}
-			}
-			preBuffer = nil // Clear after sending
-			logger.Debug("Pre-buffer sent",
-				zap.String("guild_id", guildID),
-				zap.Int("frames", preBufferCount))
-		}
-
-		// Send frames with proper timing
-		for i, frame := range opusFrames {
-			select {
-			case <-ctx.Done():
-				m.SetState(guildID, StateListening)
-				return ctx.Err()
-			default:
-				if _, err := writer.Write(frame); err != nil {
-					logger.Error("Failed to write frame",
-						zap.String("guild_id", guildID),
-						zap.Error(err))
+	go func() {
+		defer close(frames)
+		var framer *pcmFramer
+		emit := func(pcm [][]byte) bool {
+			for _, frame := range pcm {
+				opusFrames, err := encoder.Encode(frame)
+				if err != nil {
+					logger.Error("Failed to encode Opus", zap.String("guild_id", guildID), zap.Error(err))
 					continue
 				}
-				// Wait 20ms between frames (except last)
-				if i < len(opusFrames)-1 {
-					time.Sleep(frameDuration)
+				for _, opusFrame := range opusFrames {
+					select {
+					case frames <- opusFrame:
+					case <-ctx.Done():
+						return false
+					}
 				}
 			}
+			return true
 		}
-		totalFrames += len(opusFrames)
-	}
+		for chunk := range audioStream {
+			if chunk.Err != nil {
+				logger.Error("Stream error", zap.String("guild_id", guildID), zap.Error(chunk.Err))
+				streamErr = chunk.Err
+				break
+			}
+			if framer == nil {
+				var framerErr error
+				if framer, framerErr = newPCMFramer(chunk.SampleRate, m.audioFrameSize); framerErr != nil {
+					streamErr = framerErr
+					return
+				}
+			}
+			if !emit(framer.push(chunk.Data)) {
+				return
+			}
+		}
+		if framer != nil {
+			emit(framer.flush())
+		}
+	}()
 
-	// Send any remaining pre-buffer if stream ended early
-	if len(preBuffer) > 0 && preBufferCount > 0 {
-		for i, frame := range preBuffer {
-			select {
-			case <-ctx.Done():
-				m.SetState(guildID, StateListening)
-				return ctx.Err()
-			default:
-				if _, err := writer.Write(frame); err != nil {
-					logger.Error("Failed to write remaining frame",
-						zap.String("guild_id", guildID),
-						zap.Error(err))
-				}
-				if i < len(preBuffer)-1 {
-					time.Sleep(frameDuration)
-				}
-			}
-		}
+	totalFrames, err := sendPaced(ctx, guildID, conn.UDP(), frames, preBufferFrames, m.audioFrameDuration)
+	if err != nil {
+		m.SetState(guildID, StateListening)
+		return err
+	}
+	for range frames {
+		// The sender only stops early on ctx, which also stops the goroutine; this waits for it so
+		// that streamErr is safe to read.
 	}
 
 	logger.Info("PlayAudioStream: finished",
