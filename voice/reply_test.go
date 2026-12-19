@@ -72,13 +72,27 @@ func (c *numberedChat) Chat(ctx context.Context, req *ai.ChatRequest) (*ai.ChatR
 }
 
 // echoTTS "says" a text as the text's own bytes, so that playback tells which reply played.
-type echoTTS struct{ held *stage }
+// With failFirst, its first generation fails, and failedAt tells when.
+type echoTTS struct {
+	held      *stage
+	failFirst bool
+	mu        sync.Mutex
+	calls     int
+	failedAt  time.Time
+}
 
 func (e *echoTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error) {
 	return nil, errors.New("replies are generated whole")
 }
 func (e *echoTTS) Generate(ctx context.Context, req *TTSRequest) ([]byte, error) {
 	e.held.hold()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	if e.failFirst && e.calls == 1 {
+		e.failedAt = time.Now()
+		return nil, errors.New("voice engine down")
+	}
 	return []byte(req.Text), nil
 }
 func (e *echoTTS) Close() error { return nil }
@@ -207,4 +221,64 @@ func TestRepliesAreSpacedByTheCooldown(t *testing.T) {
 
 	require.Equal(t, []string{"réponse 1", "réponse 2"}, []string{first.text, second.text})
 	assert.GreaterOrEqual(t, second.at.Sub(first.at), 550*time.Millisecond)
+}
+
+// Short sounds from several people, none a turn of its own, do not drop the reply: dropped,
+// it would leave nothing to answer.
+func TestShortSoundsFromSeveralPeopleKeepTheReply(t *testing.T) {
+	tts := &echoTTS{held: newStage()}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut"}}, tts, 50, 0)
+
+	say(o, 1, "alice", 10)
+	<-tts.held.entered
+	say(o, 2, "bob", 3)   // 60 ms
+	say(o, 3, "carol", 3) // 60 ms: 120 ms together, over the 100 ms of a turn
+	close(tts.held.release)
+
+	assert.Equal(t, "réponse 1", nextPlayed(t, plays).text)
+}
+
+// A timing changed while a reply waits applies to that reply.
+func TestTheTimingsApplyWhileAReplyWaits(t *testing.T) {
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "ça va"}}, &echoTTS{}, 0, 60000)
+	o.sessions["g1"].lastReplyEnd = time.Now()
+
+	say(o, 1, "alice", 10)
+	select {
+	case p := <-plays:
+		t.Fatalf("%q played within the cooldown", p.text)
+	case <-time.After(400 * time.Millisecond):
+	}
+	live := config.DefaultConfig()
+	live.Voice.ReplyGapMs, live.Voice.ReplyCooldownMs = 0, 0
+	o.configRuntime.Store(live)
+
+	assert.Equal(t, "réponse 1", nextPlayed(t, plays).text)
+}
+
+// When speech synthesis fails, the text sent instead counts as the reply for the cooldown.
+func TestATextFallbackStartsTheCooldown(t *testing.T) {
+	tts := &echoTTS{failFirst: true}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "ça va"}}, tts, 0, 600)
+
+	say(o, 1, "alice", 10)
+	eventually := time.Now().Add(3 * time.Second)
+	for {
+		tts.mu.Lock()
+		failed := !tts.failedAt.IsZero()
+		tts.mu.Unlock()
+		if failed {
+			break
+		}
+		require.True(t, time.Now().Before(eventually), "speech synthesis was never tried")
+		time.Sleep(10 * time.Millisecond)
+	}
+	say(o, 2, "bob", 10)
+
+	p := nextPlayed(t, plays)
+	require.Equal(t, "réponse 2", p.text)
+	tts.mu.Lock()
+	failedAt := tts.failedAt
+	tts.mu.Unlock()
+	assert.GreaterOrEqual(t, p.at.Sub(failedAt), 550*time.Millisecond)
 }

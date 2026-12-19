@@ -85,12 +85,9 @@ type VoiceConversation struct {
 	// SilenceCheckCancel cancels the silence checking goroutine
 	SilenceCheckCancel context.CancelFunc
 
-	// lastSpeechAt is when anyone last spoke, lastReplyEnd when the bot last finished speaking,
-	// and speechWhilePreparingMs how much people have said since the current reply's turn was
-	// taken: enough of it drops the reply (see awaitReplySlot).
-	lastSpeechAt           time.Time
-	lastReplyEnd           time.Time
-	speechWhilePreparingMs int
+	// lastSpeechAt is when anyone last spoke, lastReplyEnd when the bot last finished speaking.
+	lastSpeechAt time.Time
+	lastReplyEnd time.Time
 
 	mu         sync.Mutex
 	processing bool
@@ -101,6 +98,9 @@ type speakerTurn struct {
 	audio *AudioBufferManager
 	// userID stays empty until Discord maps the stream to a user.
 	userID string
+	// spokenWhilePreparingMs is what this person said since the turn of the reply being
+	// prepared was taken: a whole turn of it drops the reply (see talkedOver).
+	spokenWhilePreparingMs int
 }
 
 // newConversation is a voice session listening in guildID, with no speech yet.
@@ -297,9 +297,6 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 		return ErrNotConnected
 	}
 
-	// Update state to thinking
-	o.transitionState(guildID, StateThinking)
-
 	// Get bot's nickname for prompt template
 	guildSnowflake, err := snowflake.Parse(guildID)
 	if err != nil {
@@ -427,6 +424,15 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 		o.rememberReply(guildID, conv, botID, reply)
 		return nil
 	}
+	dropped := func(why string) error {
+		logger.Info("Voice reply dropped: "+why,
+			zap.String("guild_id", guildID),
+			zap.String("text", truncateText(reply, 50)))
+		return nil
+	}
+	if o.talkedOver(conv) {
+		return dropped("people spoke while it was prepared")
+	}
 	ttsCtx, ttsCancel := context.WithTimeout(ctx, 60*time.Second)
 	audio, err := o.ttsClient.Generate(ttsCtx, o.ttsRequest(ttsText))
 	ttsCancel()
@@ -435,52 +441,69 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 			zap.Error(err),
 			zap.String("guild_id", guildID),
 			zap.String("text", truncateText(reply, 50)))
+		if o.talkedOver(conv) {
+			return dropped("people spoke while it was prepared")
+		}
 		o.rememberReply(guildID, conv, botID, reply)
 		o.sendTTSFallback(guildID, reply)
+		// The text stands for the reply: the pause and the cooldown follow it too.
+		o.endSpeech(guildID)
 		return fmt.Errorf("TTS generation failed: %w", err)
 	}
-	if !o.awaitReplySlot(ctx, conv) {
-		logger.Info("Voice reply dropped: people spoke while it was prepared",
-			zap.String("guild_id", guildID),
-			zap.String("text", truncateText(reply, 50)))
-		return nil
+	if why := o.awaitReplySlot(ctx, conv); why != "" {
+		return dropped(why)
 	}
 	o.rememberReply(guildID, conv, botID, reply)
 	return o.playReply(ctx, guildID, reply, audio)
 }
 
 // awaitReplySlot waits until a prepared reply may play: nobody has spoken for the reply gap,
-// and the cooldown since the bot's last reply is over. It returns false, and the reply is
-// dropped, once people have said VADSpeechMinMs of speech since its turn was taken, or after
-// replyMaxWait. The timings are read live.
-func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversation) bool {
-	live := o.configRuntime.Current().Voice
-	gap := time.Duration(live.ReplyGapMs) * time.Millisecond
-	cooldown := time.Duration(live.ReplyCooldownMs) * time.Millisecond
-	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
-	giveUp := time.After(replyMaxWait)
+// and the cooldown since the bot's last reply is over. It returns why the reply is dropped
+// instead, or "" to play it: someone said a whole turn meanwhile (see talkedOver), or the
+// slot did not come within replyMaxWait beyond the longer of the two timings. The timings
+// are read live, at each check.
+func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversation) string {
+	start := time.Now()
 	ticker := time.NewTicker(replySlotPoll)
 	defer ticker.Stop()
 	for {
+		live := o.configRuntime.Current().Voice
+		gap := time.Duration(live.ReplyGapMs) * time.Millisecond
+		cooldown := time.Duration(live.ReplyCooldownMs) * time.Millisecond
+		if o.talkedOver(conv) {
+			return "people spoke while it was prepared"
+		}
 		conv.mu.Lock()
-		talkedOver := conv.speechWhilePreparingMs >= speechMinMs
 		quiet := time.Since(conv.lastSpeechAt) >= gap
 		rested := time.Since(conv.lastReplyEnd) >= cooldown
 		conv.mu.Unlock()
-		switch {
-		case talkedOver:
-			return false
-		case quiet && rested:
-			return true
+		if quiet && rested {
+			return ""
+		}
+		if time.Since(start) >= max(gap, cooldown)+replyMaxWait {
+			return "the channel never went quiet"
 		}
 		select {
 		case <-ticker.C:
-		case <-giveUp:
-			return false
 		case <-ctx.Done():
-			return false
+			return "the turn timed out"
 		}
 	}
+}
+
+// talkedOver reports whether someone has said a whole turn (VADSpeechMinMs) since the turn
+// of the reply being prepared was taken. Counted per person, so that the speech dropping the
+// reply is a turn of its own, transcribed next.
+func (o *Orchestrator) talkedOver(conv *VoiceConversation) bool {
+	speechMinMs := cmp.Or(o.config.Audio.VADSpeechMinMs, 300)
+	conv.mu.Lock()
+	defer conv.mu.Unlock()
+	for _, turn := range conv.speakers {
+		if turn.spokenWhilePreparingMs >= speechMinMs {
+			return true
+		}
+	}
+	return false
 }
 
 // rememberReply adds what the bot said to the voice history and to memory.
@@ -734,7 +757,7 @@ func (o *Orchestrator) handleAudio(guildID string, ssrc uint32, userID string, a
 	if spoken := turn.audio.SpeechDuration() - spokenBefore; spoken > 0 {
 		conv.lastSpeechAt = conv.LastActivity
 		if conv.State == StateThinking {
-			conv.speechWhilePreparingMs += spoken
+			turn.spokenWhilePreparingMs += spoken
 		}
 	}
 	if conv.State == StateThinking {
@@ -793,7 +816,9 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 	conv.mu.Lock()
 	turn, ok := conv.speakers[ssrc]
 	delete(conv.speakers, ssrc)
-	conv.speechWhilePreparingMs = 0
+	for _, other := range conv.speakers {
+		other.spokenWhilePreparingMs = 0
+	}
 	conv.mu.Unlock()
 	if !ok {
 		return
