@@ -4,3 +4,5 @@ dist/
 stt-models/
 Dockerfile
 llm-models/
+omnivoices/
+omnivoice-models/

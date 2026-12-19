@@ -1,7 +1,8 @@
 # The voice engine. Two images from one file:
 #
 #   CPU (default):  docker build -t disgoroq-voice-engine voice-engine
-#   NVIDIA GPU:     docker build --target cuda -t disgoroq-voice-engine:cuda voice-engine
+#   NVIDIA GPU:     docker build --target cuda --build-context omnivoice=<omnivoice.cpp fork> \
+#                     -t disgoroq-voice-engine:cuda voice-engine
 #   Binary only:    docker build --target binary --output type=local,dest=voice-engine/dist voice-engine
 #
 # Both build on old enough C libraries (Debian bookworm, Ubuntu 22.04) for the binaries to run on
@@ -41,6 +42,24 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     cargo build --release --locked -j $JOBS --features cuda \
     && cp target/release/voice-engine /voice-engine && strip /voice-engine
 
+# omnivoice.cpp's tts-server, which speaks the OmniVoice voices (src/omnivoice.rs): the disgoroq
+# fork of ServeurpersoCom/omnivoice.cpp, branch msi-perf (reference cache, unpadded CFG,
+# --steps), given as the named build context "omnivoice". GGML_STATIC links the CUDA runtime and
+# cuBLAS in, like the engine, so the runtime image needs no CUDA libraries.
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS build-omnivoice
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=omnivoice . /omnivoice
+WORKDIR /omnivoice
+ARG JOBS=8
+ARG CUDA_ARCHITECTURES="61;89"
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_STATIC=ON \
+        -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_CUDA_NCCL=OFF \
+        -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+    && cmake --build build --target tts-server -j $JOBS \
+    && strip build/tts-server && cp build/tts-server /tts-server
+
 FROM scratch AS binary
 COPY --from=build /voice-engine /voice-engine
 
@@ -61,10 +80,14 @@ RUN apt-get update \
     && useradd --system --uid 10001 --create-home engine \
     && install -d -o engine -g engine /home/engine/.cache
 COPY --from=build-cuda /voice-engine /usr/local/bin/voice-engine
+COPY --from=build-omnivoice /tts-server /usr/local/bin/tts-server
 USER engine
+# OmniVoice stays off until VOICE_ENGINE_OMNIVOICE_SERVER names /usr/local/bin/tts-server (see
+# docker-compose.yml); its models and voices are mounted at /omnivoice and /omnivoices.
 ENV VOICE_ENGINE_HOST=0.0.0.0 \
     VOICE_ENGINE_PORT=8890 \
-    VOICE_ENGINE_VOICES_DIR=/voices
+    VOICE_ENGINE_VOICES_DIR=/voices \
+    VOICE_ENGINE_OMNIVOICE_VOICES_DIR=/omnivoices
 EXPOSE 8890
 ENTRYPOINT ["voice-engine"]
 CMD ["serve"]

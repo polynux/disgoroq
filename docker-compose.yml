@@ -18,10 +18,20 @@ x-voice-engine: &voice-engine
     # Luciole as a GGUF file in voice-engine/llm-models/, e.g. /llm/luciole.gguf; empty leaves
     # the text model to Ollama. With it, point the bot's ai.ollama.url at http://127.0.0.1:8890
     - VOICE_ENGINE_LLM_MODEL=${VOICE_ENGINE_LLM_MODEL:-}
+    # OmniVoice voices (GPU image only): voice-engine/omnivoices/<name>.wav + <name>.txt, spoken
+    # by tts-server while the bot is in a voice channel. Set the server to
+    # /usr/local/bin/tts-server and the models to files of voice-engine/omnivoice-models/, e.g.
+    # /omnivoice/omnivoice-base-Q8_0.gguf and /omnivoice/omnivoice-tokenizer-F32.gguf; an empty
+    # server leaves OmniVoice off
+    - VOICE_ENGINE_OMNIVOICE_SERVER=${VOICE_ENGINE_OMNIVOICE_SERVER:-}
+    - VOICE_ENGINE_OMNIVOICE_MODEL=${VOICE_ENGINE_OMNIVOICE_MODEL:-}
+    - VOICE_ENGINE_OMNIVOICE_CODEC=${VOICE_ENGINE_OMNIVOICE_CODEC:-}
   volumes:
     - ./voice-engine/voices:/voices:ro
     - ./voice-engine/stt-models:/stt:ro
     - ./voice-engine/llm-models:/llm:ro
+    - ./voice-engine/omnivoices:/omnivoices:ro
+    - ./voice-engine/omnivoice-models:/omnivoice:ro
     - voice-engine-cache:/home/engine/.cache
   restart: unless-stopped
 
@@ -47,6 +57,9 @@ services:
     build:
       context: ./voice-engine
       target: cuda
+      # omnivoice.cpp fork (branch msi-perf) beside this repository
+      additional_contexts:
+        omnivoice: ../omnivoice.cpp
     # `gpus: all` in newer Compose; this form also works on msi's Compose 2.5
     deploy:
       resources:

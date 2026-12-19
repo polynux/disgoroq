@@ -4,3 +4,6 @@ dist/
 stt-models/
 llm-models/*
 !llm-models/README.md
+# OmniVoice voices (private: a speaker's recording and its transcript) and models
+omnivoices/
+omnivoice-models/

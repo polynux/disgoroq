@@ -249,3 +249,70 @@ The bot sends `voice.tts.temperature` (default 0.6, from 0 to 2) with each `/v1/
 change in the web admin applies to the next reply, with no restart of the bot or the engine.
 `VOICE_ENGINE_TTS_TEMPERATURE` (`--tts-temperature`) is only the engine's default for requests
 without one, such as `cmd/voicetest`.
+
+## OmniVoice voices (2026-12-19)
+
+Pocket TTS clones a speaker loosely: against held-out clips of one speaker, ECAPA similarity
+stays at 0.50-0.63 (two halves of her own clip: 0.82), and it flattens a lively voice into a
+calmer, lower one (157 Hz against her 196 Hz, 6 semitones of range against 6-11). No setting
+(temperature, flow steps, noise clamp) changes that. `docs/tts-models-research.md` compares the
+alternatives; OmniVoice (k2-fsa, a 0.6B Qwen3 backbone over the Higgs Audio v2 codec, weights
+CC BY-NC 4.0) came first and clones closest.
+
+**How it runs.** The engine keeps Pocket TTS and adds OmniVoice voices, spoken by
+omnivoice.cpp's `tts-server` as a child process (`voice-engine/src/omnivoice.rs`):
+
+- `POST /v1/voice/prepare {"voice"}`: the bot calls it on `/voice join`. The engine starts the
+  server (models loaded on the GPU), registers the voice and measures its loudness, so the first
+  reply comes without a model load.
+- `/v1/tts` with an OmniVoice voice streams the reply piece by piece (sentences, a long first one
+  cut at its first comma), the first piece at `--omnivoice-first-steps` (16) MaskGIT steps, the
+  rest at `--omnivoice-steps` (32), through the same limiter as Pocket TTS voices.
+- `POST /v1/voice/release`: the bot calls it when it leaves its last voice channel; the server
+  stops and frees its ~2 GB of VRAM. It also stops after `--omnivoice-idle-secs` (900) without
+  speech. Nothing of OmniVoice stays on the GPU between voice sessions.
+
+A voice is `voice-engine/omnivoices/<name>.wav` (10 to 20 s, the speaker's natural voice) and
+its transcript `<name>.txt`. A name that is both an OmniVoice and a Pocket TTS voice is spoken by
+OmniVoice. Picking the parts: cut silences, keep natural and lively speech, leave out laughter,
+put-on voices and acted lines, enhance phone recordings (resemble-enhance restores the band above
+8 kHz that Discord voice messages lose), then normalise each part before joining them.
+
+**The fork.** `tts-server` comes from a disgoroq fork of ServeurpersoCom/omnivoice.cpp
+(`~/dev/omnivoice.cpp`, branch `msi-perf`), built into the CUDA image from the named build
+context `omnivoice`:
+
+| Change | Output | GTX 1060 |
+|---|---|---|
+| CFG + log_softmax of the MaskGIT steps on 8 threads | byte-identical | -0.6 s per sentence |
+| audio heads on the audio window only | byte-identical | small |
+| unpadded CFG (`OV_UNPAD_UNCOND=1`) | same quality | -35 % per step |
+| prefix K/V cache (`OV_REF_CACHE=prefix`, set by the engine): one forward per request keeps the K/V of every position before the target, each step computes the target only | same quality (ECAPA 0.737/0.601 against 0.748/0.555, WER 3 % against 5 %) | -50 % per step |
+| `tts-server --steps` and a per-request `steps` | | |
+
+A cache computed once per voice, from a prompt holding only the reference, was tried and
+dropped: the reference then reads as if the end of its transcript were not spoken yet, and the
+reply often starts with those words (WER 14 %).
+
+**Measured on msi** (GTX 1060, 18 s reference, Q8_0; the card runs at 90-94 °C and throttles):
+
+| | upstream | fork |
+|---|---|---|
+| full sentences, 32 steps (time / audio) | 1.8-2.6 | 0.56-0.62 |
+| a short first clause, 16 steps | 1.8-2.4 s | 0.75-1.27 s |
+
+Q8_0 suits the card: its quantized matmuls run on DP4A, Q5_K_M is 3x slower there, and
+disabling flash attention halves the speed. Q4_K_M loses quality (WER 11-17 %).
+
+**Setup on msi**: put `omnivoice-base-Q8_0.gguf` and `omnivoice-tokenizer-F32.gguf`
+(Hugging Face `Serveurperso/OmniVoice-GGUF`) in `voice-engine/omnivoice-models/`, the voice in
+`voice-engine/omnivoices/`, and in `.env`:
+
+```
+VOICE_ENGINE_OMNIVOICE_SERVER=/usr/local/bin/tts-server
+VOICE_ENGINE_OMNIVOICE_MODEL=/omnivoice/omnivoice-base-Q8_0.gguf
+VOICE_ENGINE_OMNIVOICE_CODEC=/omnivoice/omnivoice-tokenizer-F32.gguf
+```
+
+then set `voice.tts.default_voice` to the voice's name. Building the image:
+`docker build --target cuda --build-context omnivoice=../omnivoice.cpp voice-engine`.
