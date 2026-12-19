@@ -124,9 +124,9 @@ func TestAStallDoesNotRushTheNextFrames(t *testing.T) {
 			case 10:
 				time.Sleep(200 * time.Millisecond)
 			case 20:
-				time.Sleep(70 * time.Millisecond) // 30 to 50 ms late: over a frame, under 3
+				time.Sleep(70 * time.Millisecond) // about 30 ms late: over a frame, under 3
 			case 25:
-				time.Sleep(30 * time.Millisecond) // up to 10 ms late: under a frame
+				time.Sleep(50 * time.Millisecond) // about 10 ms late: under a frame
 			}
 			frames <- []byte{byte(i)}
 		}
