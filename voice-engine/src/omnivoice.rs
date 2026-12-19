@@ -390,7 +390,7 @@ impl Omni {
                         },
                         () = &mut released => {
                             log::info!("Voices released, OmniVoice reply stopped");
-                            return Ok(());
+                            return if spoke { Ok(()) } else { Err(anyhow::anyhow!("the voices were released")) };
                         }
                     }
                 }
@@ -405,6 +405,8 @@ impl Omni {
         .await;
         self.drop_if_stalled(&mut running, &result);
         self.alive.store(running.is_some(), Ordering::Relaxed);
+        // The error goes to a client that may not be reading: the server is not held meanwhile.
+        drop(running);
         if let Err(e) = result {
             log::error!("OmniVoice reply failed: {e:#}");
             let _ = tx.send(Err(std::io::Error::other(format!("{e:#}")))).await;
@@ -771,6 +773,31 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             .unwrap();
         assert!(!f.omni.is_running());
         drop(rx);
+    }
+
+    #[tokio::test]
+    async fn a_reply_released_before_its_first_chunk_fails() {
+        let f = fake();
+        f.omni.prepare("mia").await.unwrap();
+        // The client's queue is full: the reply's first chunk waits.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Ok(Bytes::new())).await.unwrap();
+        let omni = f.omni.clone();
+        let speaking = tokio::spawn(async move { omni.speak("mia", "long", tx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(3), f.omni.release())
+            .await
+            .expect("the release waited for the reply");
+        assert!(
+            matches!(rx.recv().await, Some(Ok(b)) if b.is_empty()),
+            "the queued item"
+        );
+        let next = rx.recv().await;
+        assert!(
+            matches!(&next, Some(Err(e)) if e.to_string().contains("released")),
+            "a reply cut before any audio must fail, got {next:?}"
+        );
+        speaking.await.unwrap();
     }
 
     #[tokio::test]
