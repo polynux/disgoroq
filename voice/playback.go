@@ -66,7 +66,8 @@ func (f *pcmFramer) flush() [][]byte {
 // sendPaced writes Opus frames on a clock of one frame per frameDuration, counted from the first
 // frame rather than from the previous write, so that the rate stays exact; then silenceFrames.
 // The first frame waits for preBuffer frames (or the end of the stream) to absorb the jitter of
-// the generation; when the generation falls behind, the clock restarts at the next frame.
+// the generation; a frame that comes more than a frame late restarts the clock, so that the next
+// ones are not rushed out to catch up. A stream without frames sends no silence either.
 // It returns the number of audio frames written.
 func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan []byte, preBuffer int, frameDuration time.Duration) (int, error) {
 	var queue [][]byte
@@ -102,7 +103,7 @@ func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan [
 
 	var due time.Time
 	write := func(frame []byte) error {
-		if now := time.Now(); due.IsZero() || now.Sub(due) > 3*frameDuration {
+		if now := time.Now(); due.IsZero() || now.Sub(due) > frameDuration {
 			due = now
 		}
 		if wait := time.Until(due); wait > 0 {
@@ -133,7 +134,7 @@ func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan [
 		}
 		sent++
 	}
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil || sent == 0 {
 		return sent, err
 	}
 	for range silenceFrames {
@@ -145,4 +146,72 @@ func sendPaced(ctx context.Context, guildID string, w io.Writer, frames <-chan [
 		}
 	}
 	return sent, nil
+}
+
+// opusStream encodes a TTS stream into the Opus frames sendPaced plays, as the chunks come. A
+// stream that fails mid-reply still gives the frames that came. streamErr waits for the encoding
+// to end, then returns why the stream failed, if it did; the encoding ends with ctx too.
+func opusStream(ctx context.Context, guildID string, audioStream <-chan StreamChunk, frameSize int, encoder *OpusEncoder) (frames <-chan []byte, streamErr func() error) {
+	out := make(chan []byte, 256)
+	done := make(chan struct{})
+	var failure error
+	emit := func(pcm [][]byte) bool {
+		for _, frame := range pcm {
+			if ctx.Err() != nil {
+				return false
+			}
+			opusFrames, err := encoder.Encode(frame)
+			if err != nil {
+				logger.Error("Failed to encode Opus", zap.String("guild_id", guildID), zap.Error(err))
+				continue
+			}
+			for _, opusFrame := range opusFrames {
+				select {
+				case out <- opusFrame:
+				case <-ctx.Done():
+					return false
+				}
+			}
+		}
+		return true
+	}
+	go func() {
+		defer close(done)
+		defer close(out)
+		var framer *pcmFramer
+		for {
+			var chunk StreamChunk
+			var ok bool
+			select {
+			case chunk, ok = <-audioStream:
+			case <-ctx.Done():
+				return
+			}
+			if !ok {
+				break
+			}
+			if chunk.Err != nil {
+				logger.Error("Stream error", zap.String("guild_id", guildID), zap.Error(chunk.Err))
+				failure = chunk.Err
+				break
+			}
+			if framer == nil {
+				var err error
+				if framer, err = newPCMFramer(chunk.SampleRate, frameSize); err != nil {
+					failure = err
+					return
+				}
+			}
+			if !emit(framer.push(chunk.Data)) {
+				return
+			}
+		}
+		if framer != nil {
+			emit(framer.flush())
+		}
+	}()
+	return out, func() error {
+		<-done
+		return failure
+	}
 }

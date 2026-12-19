@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -119,8 +120,11 @@ func TestAStallDoesNotRushTheNextFrames(t *testing.T) {
 	go func() {
 		defer close(frames)
 		for i := range 30 {
-			if i == 10 {
+			switch i {
+			case 10:
 				time.Sleep(200 * time.Millisecond)
+			case 20:
+				time.Sleep(70 * time.Millisecond) // 30 to 50 ms late: over a frame, under 3
 			}
 			frames <- []byte{byte(i)}
 		}
@@ -150,5 +154,78 @@ func TestPlaybackStopsWithItsContext(t *testing.T) {
 	}
 	if took := time.Since(start); took > 200*time.Millisecond {
 		t.Fatalf("stopped after %v", took)
+	}
+}
+
+func TestAnEmptyReplySendsNothing(t *testing.T) {
+	frames := make(chan []byte)
+	close(frames)
+	w := &timedWriter{}
+	if sent, err := sendPaced(context.Background(), "g", w, frames, 10, 20*time.Millisecond); sent != 0 || err != nil || len(w.frames) != 0 {
+		t.Fatalf("sent %d, err %v, %d writes", sent, err, len(w.frames))
+	}
+}
+
+func chunkOf(samples int) StreamChunk {
+	return StreamChunk{Data: make([]byte, samples*2), SampleRate: 24000}
+}
+
+func collect(frames <-chan []byte) int {
+	n := 0
+	for range frames {
+		n++
+	}
+	return n
+}
+
+// A stream that fails mid-reply still plays the audio that came, then reports the failure.
+func TestAFailedStreamStillGivesWhatCame(t *testing.T) {
+	encoder, err := NewOpusEncoder(960)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := make(chan StreamChunk, 4)
+	failure := errors.New("engine went away")
+	stream <- chunkOf(1920)
+	stream <- chunkOf(1920)
+	stream <- StreamChunk{Err: failure}
+	stream <- chunkOf(1920) // after the failure: dropped
+	close(stream)
+	frames, streamErr := opusStream(context.Background(), "g", stream, 960, encoder)
+	if n := collect(frames); n != 8 {
+		t.Fatalf("%d frames for 160 ms of audio, want 8", n)
+	}
+	if !errors.Is(streamErr(), failure) {
+		t.Fatalf("stream error %v", streamErr())
+	}
+}
+
+func TestAStreamAtAnUnusableRateGivesNoFrames(t *testing.T) {
+	encoder, _ := NewOpusEncoder(960)
+	stream := make(chan StreamChunk, 1)
+	stream <- StreamChunk{Data: make([]byte, 4000), SampleRate: 11025}
+	close(stream)
+	frames, streamErr := opusStream(context.Background(), "g", stream, 960, encoder)
+	if n := collect(frames); n != 0 || streamErr() == nil {
+		t.Fatalf("%d frames, error %v", n, streamErr())
+	}
+}
+
+// The encoding stops with its context even while the engine sends nothing.
+func TestTheEncodingStopsWithItsContext(t *testing.T) {
+	encoder, _ := NewOpusEncoder(960)
+	ctx, cancel := context.WithCancel(context.Background())
+	frames, streamErr := opusStream(ctx, "g", make(chan StreamChunk), 960, encoder)
+	cancel()
+	joined := make(chan struct{})
+	go func() {
+		collect(frames)
+		streamErr()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("the encoding is still waiting for the stream after its context ended")
 	}
 }

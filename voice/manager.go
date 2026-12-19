@@ -579,61 +579,12 @@ func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStre
 		}
 	}
 
-	// The chunks become whole frames here, while sendPaced plays them on its clock. A stream that
-	// fails mid-reply still plays what came, then reports the error so that the caller can fall
-	// back to text.
-	frames := make(chan []byte, 256)
-	var streamErr error
-	go func() {
-		defer close(frames)
-		var framer *pcmFramer
-		emit := func(pcm [][]byte) bool {
-			for _, frame := range pcm {
-				opusFrames, err := encoder.Encode(frame)
-				if err != nil {
-					logger.Error("Failed to encode Opus", zap.String("guild_id", guildID), zap.Error(err))
-					continue
-				}
-				for _, opusFrame := range opusFrames {
-					select {
-					case frames <- opusFrame:
-					case <-ctx.Done():
-						return false
-					}
-				}
-			}
-			return true
-		}
-		for chunk := range audioStream {
-			if chunk.Err != nil {
-				logger.Error("Stream error", zap.String("guild_id", guildID), zap.Error(chunk.Err))
-				streamErr = chunk.Err
-				break
-			}
-			if framer == nil {
-				var framerErr error
-				if framer, framerErr = newPCMFramer(chunk.SampleRate, m.audioFrameSize); framerErr != nil {
-					streamErr = framerErr
-					return
-				}
-			}
-			if !emit(framer.push(chunk.Data)) {
-				return
-			}
-		}
-		if framer != nil {
-			emit(framer.flush())
-		}
-	}()
-
+	frames, streamErr := opusStream(ctx, guildID, audioStream, m.audioFrameSize, encoder)
 	totalFrames, err := sendPaced(ctx, guildID, conn.UDP(), frames, preBufferFrames, m.audioFrameDuration)
-	if err != nil {
-		m.SetState(guildID, StateListening)
-		return err
-	}
-	for range frames {
-		// The sender only stops early on ctx, which also stops the goroutine; this waits for it so
-		// that streamErr is safe to read.
+	// A stream that failed mid-reply has played what came; its error lets the caller fall back to
+	// text.
+	if failed := streamErr(); err == nil && failed != nil {
+		err = fmt.Errorf("audio stream failed: %w", failed)
 	}
 
 	logger.Info("PlayAudioStream: finished",
@@ -642,10 +593,7 @@ func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStre
 
 	// Return to listening state
 	m.SetState(guildID, StateListening)
-	if streamErr != nil {
-		return fmt.Errorf("audio stream failed: %w", streamErr)
-	}
-	return nil
+	return err
 }
 
 // SendTextFallback sends a text message to the voice session's text channel.
