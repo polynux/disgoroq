@@ -94,17 +94,26 @@ func (h *VoiceHandler) HandleVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 			// Find a text channel for fallback messages
 			textChannelID := h.findDefaultTextChannel(e.VoiceState.GuildID)
 
-			// Join off the gateway's goroutine: the join waits for the voice events the
-			// gateway delivers. A DAVE handshake can take 30+ seconds.
+			// Register the join here, so that a leave right after cancels it, and run it off
+			// the gateway's goroutine: it waits for the voice events the gateway delivers. A
+			// DAVE handshake can take 30+ seconds.
+			joinCtx, joinCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			join, err := h.orchestrator.BeginJoin(joinCtx, guildID, autoJoinChannel, textChannelID)
+			if err != nil {
+				joinCancel()
+				if !errors.Is(err, voice.ErrAlreadyConnected) {
+					logger.Error("Failed to auto-join voice channel",
+						zap.String("guild_id", guildID),
+						zap.String("channel_id", autoJoinChannel),
+						zap.Error(err))
+				}
+				return
+			}
 			go func() {
-				joinCtx, joinCancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer joinCancel()
-				err := h.orchestrator.JoinVoice(joinCtx, guildID, autoJoinChannel, textChannelID)
-				switch {
-				case errors.Is(err, voice.ErrAlreadyConnected):
-					// Someone else's arrival started the join.
+				switch err := join(); {
 				case errors.Is(err, voice.ErrJoinCancelled):
-					logger.Info("Auto-join cancelled: the channel emptied during the join",
+					logger.Info("Auto-join cancelled: the bot was asked to leave during the join",
 						zap.String("guild_id", guildID))
 				case err != nil:
 					logger.Error("Failed to auto-join voice channel",

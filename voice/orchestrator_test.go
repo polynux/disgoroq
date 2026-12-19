@@ -193,3 +193,23 @@ func TestAPrepareAfterTheLastLeaveReleasesAgain(t *testing.T) {
 	assert.Len(t, tts.prepared, 1)
 	assert.Equal(t, 2, tts.released, "the late prepare left its voice loaded")
 }
+
+// A leave that ended the voice session while the join was finishing leaves no conversation.
+func TestAConversationDoesNotOutliveItsSession(t *testing.T) {
+	o := orchestratorInVoice(&recordingTTS{}, &recordingRest{})
+	delete(o.manager.sessions, "g1")
+	delete(o.sessions, "g1")
+
+	assert.ErrorIs(t, o.startConversation("g1", "222", "111"), ErrJoinCancelled)
+	assert.NotContains(t, o.sessions, "g1")
+}
+
+func TestALeaveStopsTheSilenceChecker(t *testing.T) {
+	o := orchestratorInVoice(&recordingTTS{}, &recordingRest{})
+	stopped := false
+	o.sessions["g1"].SilenceCheckCancel = func() { stopped = true }
+
+	o.handleLeave("g1")
+
+	assert.True(t, stopped)
+}

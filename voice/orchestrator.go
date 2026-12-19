@@ -195,43 +195,61 @@ func (o *Orchestrator) currentVoiceSystemPrompt() string {
 	return o.configRuntime.Current().Bot.DefaultPrompt
 }
 
-// JoinVoice connects to a voice channel and starts listening.
+// JoinVoice connects to a voice channel and starts listening: BeginJoin, then the join.
 func (o *Orchestrator) JoinVoice(ctx context.Context, guildID, channelID, textChannelID string) error {
-	if o.repo != nil && !o.repo.GetVoiceEnabled(ctx, guildID) {
-		return ErrVoiceDisabled
-	}
-
-	// Check if already connected
-	if o.manager.IsConnected(guildID) {
-		return ErrAlreadyConnected
-	}
-
-	// Join the voice channel
-	if err := o.manager.JoinVoice(ctx, guildID, channelID, textChannelID); err != nil {
+	join, err := o.BeginJoin(ctx, guildID, channelID, textChannelID)
+	if err != nil {
 		return err
 	}
+	return join()
+}
 
+// BeginJoin registers a join of the voice channel and returns the function that performs it
+// and starts listening (see Manager.BeginJoin): a gateway event handler registers the join,
+// so that a leave right after cancels it, and runs it on a goroutine of its own.
+func (o *Orchestrator) BeginJoin(ctx context.Context, guildID, channelID, textChannelID string) (func() error, error) {
+	if o.repo != nil && !o.repo.GetVoiceEnabled(ctx, guildID) {
+		return nil, ErrVoiceDisabled
+	}
+	if o.manager.IsConnected(guildID) {
+		return nil, ErrAlreadyConnected
+	}
+	join, err := o.manager.BeginJoin(ctx, guildID, channelID, textChannelID)
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		if err := join(); err != nil {
+			return err
+		}
+		return o.startConversation(guildID, channelID, textChannelID)
+	}, nil
+}
+
+// startConversation starts listening in the voice session just joined, unless a leave ended
+// that session already: the conversation would outlive it.
+func (o *Orchestrator) startConversation(guildID, channelID, textChannelID string) error {
 	conv := o.newConversation(guildID, textChannelID)
+	o.sessionsMu.Lock()
+	if !o.manager.IsConnected(guildID) {
+		o.sessionsMu.Unlock()
+		return ErrJoinCancelled
+	}
+	// Discord sends no packets during silence: a checker ends turns on wall-clock time.
+	silenceCheckCtx, silenceCheckCancel := context.WithCancel(context.Background())
+	conv.SilenceCheckCancel = silenceCheckCancel
+	o.sessions[guildID] = conv
+	o.sessionsMu.Unlock()
+	go o.silenceChecker(silenceCheckCtx, guildID, conv)
+
 	logger.Info("Voice session created with VAD settings",
 		zap.String("guild_id", guildID),
 		zap.Float64("vad_threshold", o.vadThreshold()),
 		zap.Int("silence_threshold_ms", o.config.Audio.VADSilenceMs),
 		zap.Int("speech_min_ms", o.config.Audio.VADSpeechMinMs))
-
-	// Start silence checker goroutine
-	// Discord doesn't send packets during silence, so we need to detect it via timeout
-	silenceCheckCtx, silenceCheckCancel := context.WithCancel(context.Background())
-	conv.SilenceCheckCancel = silenceCheckCancel
-	go o.silenceChecker(silenceCheckCtx, guildID, conv)
-
-	o.sessionsMu.Lock()
-	o.sessions[guildID] = conv
-	o.sessionsMu.Unlock()
-
 	logger.Info("Voice orchestrator joined channel",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
-
 	return nil
 }
 
@@ -770,6 +788,9 @@ func (o *Orchestrator) handleLeave(guildID string) {
 	if conv, exists := o.sessions[guildID]; exists {
 		if conv.CancelFunc != nil {
 			conv.CancelFunc()
+		}
+		if conv.SilenceCheckCancel != nil {
+			conv.SilenceCheckCancel()
 		}
 		delete(o.sessions, guildID)
 	}

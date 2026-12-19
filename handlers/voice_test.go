@@ -487,3 +487,18 @@ func TestTheAudioListenerStopsAfterALeave(t *testing.T) {
 		t.Fatalf("the listener read the closed socket %d more times after the leave", after-before)
 	}
 }
+
+// The join is registered before the event handler returns, so that a leave event right after
+// it, before the join's goroutine runs, still cancels it.
+func TestAJoinIsRegisteredBeforeItsEventIsHandled(t *testing.T) {
+	vb := newVoiceBot(t, false)
+	vb.voiceStateUpdate(testHuman, 0, testAutoJoin)
+	registered := make(chan bool, 1)
+	vb.events <- func() {
+		_, joining := vb.orch.GetManager().TargetChannel(testGuild.String())
+		registered <- joining
+	}
+	if !<-registered {
+		t.Fatal("a leave handled right after the arrival would find no join to cancel")
+	}
+}

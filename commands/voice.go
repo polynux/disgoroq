@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -276,13 +277,24 @@ func (vc *VoiceCommands) handleJoin(e *events.ApplicationCommandInteractionCreat
 		Content: fmt.Sprintf("🔊 Connecting to **%s**...", channelName),
 	})
 
-	// Do the voice join asynchronously
+	// Register the join now, so that a /voice leave right after cancels it, and do it
+	// asynchronously, with a longer timeout (a DAVE handshake can take time).
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	join, joinErr := vc.orchestrator.BeginJoin(joinCtx, guildIDStr, channelID, textChannelID)
 	go func() {
-		// Use a longer timeout for voice join (DAVE handshake can take time)
-		joinCtx, joinCancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer joinCancel()
 
-		if err := vc.orchestrator.JoinVoice(joinCtx, guildIDStr, channelID, textChannelID); err != nil {
+		err := joinErr
+		if err == nil {
+			err = join()
+		}
+		if errors.Is(err, voice.ErrJoinCancelled) {
+			_, _ = vc.client.Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.MessageCreate{
+				Content: "🔇 Connexion annulée : on m'a demandé de quitter le vocal.",
+			})
+			return
+		}
+		if err != nil {
 			logger.Error("Failed to join voice channel",
 				zap.String("guild_id", guildIDStr),
 				zap.String("channel_id", channelID),
@@ -490,8 +502,8 @@ func (vc *VoiceCommands) handleDisable(e *events.ApplicationCommandInteractionCr
 	}
 	guildIDStr := guildID.String()
 
-	// Leave voice channel if connected
-	if vc.orchestrator.IsConnected(guildIDStr) {
+	// Leave the voice channel the bot is in, or cancel its join
+	if _, inOrJoining := vc.orchestrator.GetManager().TargetChannel(guildIDStr); inOrJoining {
 		_ = vc.orchestrator.LeaveVoice(guildIDStr)
 	}
 

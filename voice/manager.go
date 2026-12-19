@@ -78,36 +78,47 @@ func NewManager(client *bot.Client, cfg config.VoiceConfig) *Manager {
 	}
 }
 
-// pendingJoin is a join under way: LeaveVoice cancels it.
+// pendingJoin is a join under way: LeaveVoice cancels it with ErrJoinCancelled.
 type pendingJoin struct {
 	channelID string
-	cancel    context.CancelFunc
+	cancel    context.CancelCauseFunc
 }
 
-// JoinVoice connects the bot to a voice channel in a guild. A join already under way for
-// the guild makes it return ErrAlreadyConnected; a LeaveVoice meanwhile, ErrJoinCancelled.
-//
-// m.mu is held only around the bookkeeping: opening the connection waits for Discord's voice
-// events, and the handlers of those events read this manager.
+// JoinVoice connects the bot to a voice channel in a guild: BeginJoin, then the join.
 func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannelID string) error {
+	join, err := m.BeginJoin(ctx, guildID, channelID, textChannelID)
+	if err != nil {
+		return err
+	}
+	return join()
+}
+
+// BeginJoin registers a join of channelID, so that a LeaveVoice from now on cancels it
+// (ErrJoinCancelled), and returns the function that performs it, which the caller must run.
+// A join already under way for the guild gives ErrAlreadyConnected.
+//
+// Registering is quick and the join is not, so that a gateway event handler can register the
+// join and then run it on a goroutine of its own: the join waits for Discord's voice events,
+// which that handler's goroutine delivers. m.mu is held only around the bookkeeping, since
+// the handlers of those events read this manager.
+func (m *Manager) BeginJoin(ctx context.Context, guildID, channelID, textChannelID string) (func() error, error) {
 	guildSnowflake, err := snowflake.Parse(guildID)
 	if err != nil {
-		return fmt.Errorf("invalid guild ID: %w", err)
+		return nil, fmt.Errorf("invalid guild ID: %w", err)
 	}
 	channelSnowflake, err := snowflake.Parse(channelID)
 	if err != nil {
-		return fmt.Errorf("invalid channel ID: %w", err)
+		return nil, fmt.Errorf("invalid channel ID: %w", err)
 	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.joining[guildID] != nil {
-		m.mu.Unlock()
-		return ErrAlreadyConnected
+		return nil, ErrAlreadyConnected
 	}
 	if session, exists := m.sessions[guildID]; exists {
 		if session.ChannelID == channelID {
-			m.mu.Unlock()
-			return ErrAlreadyConnected
+			return nil, ErrAlreadyConnected
 		}
 		logger.Info("Leaving current voice channel before joining new one",
 			zap.String("guild_id", guildID),
@@ -115,24 +126,46 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 			zap.String("new_channel", channelID))
 		_ = m.leaveVoiceLocked(ctx, guildID)
 	}
-	joinCtx, cancelJoin := context.WithCancel(ctx)
-	defer cancelJoin()
-	m.joining[guildID] = &pendingJoin{channelID: channelID, cancel: cancelJoin}
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.joining, guildID)
-		m.mu.Unlock()
-	}()
+	joinCtx, cancelJoin := context.WithCancelCause(ctx)
+	pending := &pendingJoin{channelID: channelID, cancel: cancelJoin}
+	m.joining[guildID] = pending
+
+	return func() error {
+		defer cancelJoin(nil)
+		defer func() {
+			m.mu.Lock()
+			if m.joining[guildID] == pending {
+				delete(m.joining, guildID)
+			}
+			m.mu.Unlock()
+		}()
+		err := m.join(joinCtx, guildSnowflake, channelSnowflake, guildID, channelID, textChannelID)
+		if err != nil && !errors.Is(err, ErrJoinCancelled) {
+			logger.Error("Failed to join voice channel",
+				zap.String("guild_id", guildID),
+				zap.String("channel_id", channelID),
+				zap.Error(err))
+		}
+		return err
+	}, nil
+}
+
+// join opens the voice connection and creates the session. When joinCtx ends first, the
+// connection is closed, so that Discord does not show the bot in the channel, and the cause is
+// returned: ErrJoinCancelled after a leave.
+func (m *Manager) join(joinCtx context.Context, guildSnowflake, channelSnowflake snowflake.ID, guildID, channelID, textChannelID string) error {
+	closeConn := func(conn voice.Conn) {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn.Close(closeCtx)
+		closeCancel()
+	}
 
 	// Check if there's an existing connection in the voice manager and close it
 	// This can happen if leaveVoice didn't fully clean up
 	if existingConn := m.client.VoiceManager.GetConn(guildSnowflake); existingConn != nil {
 		logger.Info("Found existing voice connection, closing it",
 			zap.String("guild_id", guildID))
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		existingConn.Close(closeCtx)
-		closeCancel()
+		closeConn(existingConn)
 	}
 
 	// Create voice connection using disgo's voice manager
@@ -140,41 +173,28 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 
 	// Open voice connection (selfMute=false, selfDeaf=false)
 	if err := conn.Open(joinCtx, channelSnowflake, false, false); err != nil {
-		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-			err = ErrJoinCancelled
+		closeConn(conn)
+		if joinCtx.Err() != nil {
+			return context.Cause(joinCtx)
 		}
-		logger.Error("Failed to join voice channel",
-			zap.String("guild_id", guildID),
-			zap.String("channel_id", channelID),
-			zap.Error(err))
-		// Discord may already show the bot in the channel: leave it there too.
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn.Close(closeCtx)
-		closeCancel()
 		return err
 	}
 
 	// Wait for gateway to be ready (DAVE key exchange must complete before receiving audio)
-	readyTimeout := 30 * time.Second
-	readyCtx, readyCancel := context.WithTimeout(context.Background(), readyTimeout)
+	readyCtx, readyCancel := context.WithTimeout(joinCtx, 30*time.Second)
 	defer readyCancel()
-
 	for {
 		status := conn.Gateway().Status()
 		if status == voice.StatusReady {
 			break
 		}
 		select {
-		case <-joinCtx.Done():
-			conn.Close(context.Background())
-			return ErrJoinCancelled
 		case <-readyCtx.Done():
-			logger.Error("Timeout waiting for voice gateway ready",
-				zap.String("guild_id", guildID),
-				zap.String("channel_id", channelID),
-				zap.Int("status", int(status)))
-			conn.Close(context.Background())
-			return fmt.Errorf("timeout waiting for voice gateway ready")
+			closeConn(conn)
+			if joinCtx.Err() != nil {
+				return context.Cause(joinCtx)
+			}
+			return fmt.Errorf("timeout waiting for voice gateway ready (status %d)", int(status))
 		case <-time.After(100 * time.Millisecond):
 			// Continue polling
 		}
@@ -186,18 +206,13 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 
 	// Wait additional time for DAVE key exchange to complete
 	// Even after StatusReady, DAVE needs time to set up MLS keys
-	daveSetupDelay := 500 * time.Millisecond
-	logger.Debug("Waiting for DAVE key exchange",
-		zap.String("guild_id", guildID),
-		zap.Duration("delay", daveSetupDelay))
 	select {
 	case <-joinCtx.Done():
-		conn.Close(context.Background())
-		return ErrJoinCancelled
-	case <-time.After(daveSetupDelay):
+		closeConn(conn)
+		return context.Cause(joinCtx)
+	case <-time.After(500 * time.Millisecond):
 	}
 
-	// Create new voice session
 	session := &VoiceSession{
 		GuildID:       guildID,
 		ChannelID:     channelID,
@@ -209,8 +224,8 @@ func (m *Manager) JoinVoice(ctx context.Context, guildID, channelID, textChannel
 	if joinCtx.Err() != nil {
 		// Left while the join was ending.
 		m.mu.Unlock()
-		conn.Close(context.Background())
-		return ErrJoinCancelled
+		closeConn(conn)
+		return context.Cause(joinCtx)
 	}
 	m.sessions[guildID] = session
 	m.mu.Unlock()
@@ -237,7 +252,7 @@ func (m *Manager) LeaveVoice(ctx context.Context, guildID string) error {
 	if _, inVoice := m.sessions[guildID]; !inVoice {
 		if join := m.joining[guildID]; join != nil {
 			logger.Info("Cancelling voice join", zap.String("guild_id", guildID))
-			join.cancel()
+			join.cancel(ErrJoinCancelled)
 			return nil
 		}
 	}
