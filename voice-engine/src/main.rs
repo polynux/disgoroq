@@ -93,7 +93,8 @@ struct ModelArgs {
     #[arg(
         long,
         env = "VOICE_ENGINE_TTS_EOS_THRESHOLD",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        value_parser = finite_number
     )]
     tts_eos_threshold: Option<f32>,
 }
@@ -261,6 +262,13 @@ fn optional_temperature(value: &str) -> Result<OptionalTemperature, String> {
         .parse::<f32>()
         .map_err(|_| format!("{value:?} is not a number"))?;
     Temperature::new(number).map(|t| OptionalTemperature(Some(t)))
+}
+
+fn finite_number(value: &str) -> Result<f32, String> {
+    match value.parse::<f32>() {
+        Ok(number) if number.is_finite() => Ok(number),
+        _ => Err(format!("{value:?} is not a finite number")),
+    }
 }
 
 fn positive_number(value: &str) -> Result<f32, String> {
@@ -507,6 +515,7 @@ mod tests {
             ["--tts-noise-clamp", "0"],
             ["--tts-noise-clamp", "-1"],
             ["--tts-noise-clamp", "inf"],
+            ["--tts-eos-threshold", "NaN"],
         ] {
             assert!(
                 Cli::try_parse_from(argv.iter().chain(&bad)).is_err(),

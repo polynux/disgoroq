@@ -246,10 +246,7 @@ async fn health(State(engine): State<Arc<Engine>>) -> Json<Health> {
             .as_ref()
             .map(|o| o.voice_names())
             .unwrap_or_default(),
-        omni_running: match &engine.omni {
-            Some(omni) => omni.is_running().await,
-            None => false,
-        },
+        omni_running: engine.omni.as_ref().is_some_and(|o| o.is_running()),
     })
 }
 
@@ -293,8 +290,9 @@ async fn voice_prepare(
 /// Frees what the voices hold on the GPU (the OmniVoice server). The bot calls it when it
 /// leaves its last voice channel; the next prepare or reply starts the server again.
 async fn voice_release(State(engine): State<Arc<Engine>>) -> Response {
-    if let Some(omni) = &engine.omni {
-        omni.release().await;
+    if let Some(omni) = engine.omni.clone() {
+        // In a task of its own, so that it still happens if the caller gives up waiting.
+        let _ = tokio::spawn(async move { omni.release().await }).await;
     }
     Json(serde_json::json!({ "released": true })).into_response()
 }

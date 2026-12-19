@@ -185,3 +185,17 @@ func TestJoinPreparesTheVoiceAndTheLastLeaveReleasesIt(t *testing.T) {
 	o.handleLeave("g2")
 	assert.Equal(t, 1, tts.released)
 }
+
+// A leave whose release came before the join's prepare: the prepare, finding no voice channel
+// any more, releases what it started.
+func TestAPrepareAfterTheLastLeaveReleasesAgain(t *testing.T) {
+	tts := &preparingTTS{}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	delete(o.manager.sessions, "g1")
+
+	o.handleLeave("g1")
+	assert.Equal(t, 1, tts.released)
+	o.handleJoin("g1", "222")
+	assert.Len(t, tts.prepared, 1)
+	assert.Equal(t, 2, tts.released, "the late prepare left its voice loaded")
+}

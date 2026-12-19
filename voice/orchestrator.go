@@ -41,6 +41,10 @@ type Orchestrator struct {
 
 	// Callbacks
 	onStateChange func(guildID string, oldState, newState AgentState)
+
+	// voiceResourcesMu orders the engine's voice prepares and releases: join and leave
+	// callbacks run on goroutines of their own.
+	voiceResourcesMu sync.Mutex
 }
 
 // Repository defines the interface for voice-related database operations.
@@ -757,16 +761,31 @@ func (o *Orchestrator) handleJoin(guildID, channelID string) {
 	if !ok {
 		return
 	}
+	o.voiceResourcesMu.Lock()
+	defer o.voiceResourcesMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	start := time.Now()
 	if err := preparer.PrepareVoice(ctx, o.config.TTS.DefaultVoice); err != nil {
 		logger.Warn("Voice engine could not prepare the voice; the first reply will",
 			zap.String("voice", o.config.TTS.DefaultVoice), zap.Error(err))
-		return
+	} else {
+		logger.Info("Voice ready",
+			zap.String("voice", o.config.TTS.DefaultVoice), zap.Duration("took", time.Since(start)))
 	}
-	logger.Info("Voice ready",
-		zap.String("voice", o.config.TTS.DefaultVoice), zap.Duration("took", time.Since(start)))
+	// Left again while the voice was getting ready: its release may have come first.
+	if !o.manager.HasSessions() {
+		o.releaseVoices(preparer)
+	}
+}
+
+// releaseVoices has the engine free what the voices hold; voiceResourcesMu is held.
+func (o *Orchestrator) releaseVoices(preparer VoicePreparer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := preparer.ReleaseVoices(ctx); err != nil {
+		logger.Warn("Voice engine could not release the voices", zap.Error(err))
+	}
 }
 
 // handleLeave is called when the bot leaves a voice channel.
@@ -783,12 +802,13 @@ func (o *Orchestrator) handleLeave(guildID string) {
 	logger.Info("Voice orchestrator handling leave",
 		zap.String("guild_id", guildID))
 
-	// Out of the last voice channel: the engine frees what the voices hold on the GPU.
-	if preparer, ok := o.ttsClient.(VoicePreparer); ok && !o.manager.HasSessions() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := preparer.ReleaseVoices(ctx); err != nil {
-			logger.Warn("Voice engine could not release the voices", zap.Error(err))
+	// Out of the last voice channel: the engine frees what the voices hold on the GPU. Decided
+	// under voiceResourcesMu, so that a join that came meanwhile keeps its voice.
+	if preparer, ok := o.ttsClient.(VoicePreparer); ok {
+		o.voiceResourcesMu.Lock()
+		defer o.voiceResourcesMu.Unlock()
+		if !o.manager.HasSessions() {
+			o.releaseVoices(preparer)
 		}
 	}
 }

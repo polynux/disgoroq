@@ -16,15 +16,23 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 /// The server speaks 24 kHz mono, like Pocket TTS.
 pub const SAMPLE_RATE: usize = 24_000;
 
-/// How long the server may take to load its models and answer.
-const START_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long the server may take to load its models and answer. The bot waits 3 min for a
+/// prepare, which also registers and calibrates the voice.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bounds on each call to the server: a server that stops answering is killed instead of
+/// holding the engine. A piece's audio comes once the piece is generated.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(60);
+const PIECE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A first sentence longer than this is cut at its first comma, so that the voice starts sooner.
 const FIRST_PIECE_MAX_CHARS: usize = 60;
@@ -63,16 +71,29 @@ pub struct Omni {
     http: reqwest::Client,
     /// The server while it runs. Held for a whole reply: the server speaks one at a time.
     running: Mutex<Option<Running>>,
+    /// Whether the server runs, readable without waiting for a reply or a start.
+    alive: AtomicBool,
+    /// A release asked: a reply in progress stops at its next chunk.
+    releasing: AtomicBool,
+    released: Notify,
     last_used: StdMutex<Instant>,
+    piece_timeout: Duration,
 }
 
 impl Omni {
     pub fn new(config: OmniConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(HEALTH_TIMEOUT)
+                .build()
+                .expect("a client without TLS settings builds"),
             running: Mutex::new(None),
+            alive: AtomicBool::new(false),
+            releasing: AtomicBool::new(false),
+            released: Notify::new(),
             last_used: StdMutex::new(Instant::now()),
+            piece_timeout: PIECE_TIMEOUT,
         }
     }
 
@@ -87,8 +108,8 @@ impl Omni {
             && self.voice_files(name).1.is_file()
     }
 
-    pub async fn is_running(&self) -> bool {
-        self.running.lock().await.is_some()
+    pub fn is_running(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
     }
 
     fn voice_files(&self, name: &str) -> (PathBuf, PathBuf) {
@@ -111,32 +132,64 @@ impl Omni {
     /// comes without the model load.
     pub async fn prepare(&self, name: &str) -> Result<()> {
         let mut running = self.running.lock().await;
-        self.ready(&mut running, name).await?;
-        Ok(())
+        let result = self.ready(&mut running, name).await;
+        self.drop_if_stalled(&mut running, &result);
+        result.map(|_| ())
     }
 
-    /// Stops the server, which frees its GPU memory. Waits for a reply in progress.
+    /// Stops the server, which frees its GPU memory. A reply in progress stops at its next
+    /// chunk.
     pub async fn release(&self) {
+        self.releasing.store(true, Ordering::SeqCst);
+        self.released.notify_waiters();
         let mut running = self.running.lock().await;
+        self.stop(&mut running).await;
+        self.releasing.store(false, Ordering::SeqCst);
+    }
+
+    async fn stop(&self, running: &mut Option<Running>) {
         if let Some(mut server) = running.take() {
             let _ = server.child.kill().await;
             log::info!("OmniVoice server stopped");
+        }
+        self.alive.store(false, Ordering::Relaxed);
+    }
+
+    /// A server that stopped answering is dropped, which kills it: the next prepare or reply
+    /// starts a new one.
+    fn drop_if_stalled<T>(&self, running: &mut Option<Running>, result: &Result<T>) {
+        let stalled = result.as_ref().err().is_some_and(|e| {
+            e.chain().any(|c| {
+                c.downcast_ref::<reqwest::Error>()
+                    .is_some_and(|r| r.is_timeout())
+            })
+        });
+        if stalled && running.take().is_some() {
+            log::error!("OmniVoice server stopped answering; killed");
+            self.alive.store(false, Ordering::Relaxed);
         }
     }
 
     /// Stops the server once it has been idle for `idle`. Runs until the engine stops.
     pub async fn watch_idle(self: std::sync::Arc<Self>) {
-        let mut ticks = tokio::time::interval(Duration::from_secs(15));
+        let every =
+            (self.config.idle / 2).clamp(Duration::from_millis(10), Duration::from_secs(15));
+        let mut ticks = tokio::time::interval(every);
         loop {
             ticks.tick().await;
+            if !self.is_running() {
+                continue;
+            }
+            // Decided under the lock, so that a prepare or reply that just started counts.
+            let mut running = self.running.lock().await;
             let idle_for = self
                 .last_used
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .elapsed();
-            if idle_for >= self.config.idle && self.is_running().await {
+            if running.is_some() && idle_for >= self.config.idle {
                 log::info!("OmniVoice idle for {} s", idle_for.as_secs());
-                self.release().await;
+                self.stop(&mut running).await;
             }
         }
     }
@@ -152,6 +205,7 @@ impl Omni {
         }
         if running.is_none() {
             *running = Some(self.start().await?);
+            self.alive.store(true, Ordering::Relaxed);
         }
         let server = running.as_mut().expect("started above");
         if let Some(gain) = server.gains.get(name) {
@@ -190,6 +244,7 @@ impl Omni {
             if self
                 .http
                 .get(self.url("/health"))
+                .timeout(HEALTH_TIMEOUT)
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success())
@@ -231,6 +286,7 @@ impl Omni {
             .http
             .post(self.url("/v1/audio/voices"))
             .json(&body)
+            .timeout(REGISTER_TIMEOUT)
             .send()
             .await?;
         if !response.status().is_success() {
@@ -271,6 +327,7 @@ impl Omni {
             .http
             .post(self.url("/v1/audio/speech"))
             .json(&body)
+            .timeout(self.piece_timeout)
             .send()
             .await?;
         if !response.status().is_success() {
@@ -305,13 +362,24 @@ impl Omni {
                         continue;
                     }
                     any = true;
-                    if tx
-                        .send(Ok(Bytes::from(f32_to_s16le(&limiter.process(&pcm)))))
-                        .await
-                        .is_err()
-                    {
-                        log::info!("Client left, OmniVoice reply stopped");
+                    let chunk = Ok(Bytes::from(f32_to_s16le(&limiter.process(&pcm))));
+                    // A release stops the reply even while it waits for a slow client.
+                    let released = self.released.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
+                    if self.releasing.load(Ordering::SeqCst) {
+                        log::info!("Voices released, OmniVoice reply stopped");
                         return Ok(());
+                    }
+                    tokio::select! {
+                        sent = tx.send(chunk) => if sent.is_err() {
+                            log::info!("Client left, OmniVoice reply stopped");
+                            return Ok(());
+                        },
+                        () = &mut released => {
+                            log::info!("Voices released, OmniVoice reply stopped");
+                            return Ok(());
+                        }
                     }
                 }
                 // The server answers 200 with no audio when synthesis fails mid-stream.
@@ -323,6 +391,7 @@ impl Omni {
             anyhow::Ok(())
         }
         .await;
+        self.drop_if_stalled(&mut running, &result);
         if let Err(e) = result {
             log::error!("OmniVoice reply failed: {e:#}");
             let _ = tx.send(Err(std::io::Error::other(format!("{e:#}")))).await;
@@ -511,9 +580,9 @@ mod tests {
 
     /// A stand-in for tts-server: --port <n> --steps <n> and the voice/speech endpoints; it
     /// logs each request body to $FAKE_LOG, answers 120 ms of a tone per request, and nothing
-    /// for the text "silence".
+    /// for the text "silence", 4 s of chunks slowly for "long", and stalls on "stall".
     const FAKE_SERVER: &str = r#"
-import http.server, json, math, os, struct, sys
+import http.server, json, math, os, struct, sys, time
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 log = open(os.environ["FAKE_LOG"], "a")
@@ -525,19 +594,28 @@ class H(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         body.pop("wav_b64", None)
         log.write(json.dumps({"path": self.path, **body}) + "\n"); log.flush()
+        if body.get("input") == "stall":
+            time.sleep(30)
         self.send_response(200); self.end_headers()
-        if self.path == "/v1/audio/speech" and body["input"] != "silence":
-            n = 2880
-            self.wfile.write(b"".join(struct.pack("<h", int(8000 * math.sin(i / 10))) for i in range(n)))
+        tone = b"".join(struct.pack("<h", int(8000 * math.sin(i / 10))) for i in range(2880))
+        if self.path == "/v1/audio/speech" and body["input"] == "long":
+            for _ in range(200):
+                self.wfile.write(tone); self.wfile.flush(); time.sleep(0.02)
+        elif self.path == "/v1/audio/speech" and body["input"] != "silence":
+            self.wfile.write(tone)
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 "#;
 
     struct Fake {
         dir: tempfile::TempDir,
-        omni: Omni,
+        omni: std::sync::Arc<Omni>,
     }
 
     fn fake() -> Fake {
+        fake_with(|omni| omni)
+    }
+
+    fn fake_with(adjust: impl FnOnce(Omni) -> Omni) -> Fake {
         // A port the system just handed out, so leftover servers cannot answer for this one.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -563,7 +641,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         std::fs::create_dir(&voices).unwrap();
         std::fs::write(voices.join("mia.wav"), b"RIFF").unwrap();
         std::fs::write(voices.join("mia.txt"), "Bonjour.\n").unwrap();
-        let omni = Omni::new(OmniConfig {
+        let omni = adjust(Omni::new(OmniConfig {
             server,
             model: "m.gguf".into(),
             codec: "c.gguf".into(),
@@ -573,8 +651,11 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             first_steps: 16,
             idle: Duration::from_secs(3600),
             target_lufs: -16.0,
-        });
-        Fake { dir, omni }
+        }));
+        Fake {
+            dir,
+            omni: std::sync::Arc::new(omni),
+        }
     }
 
     impl Fake {
@@ -606,9 +687,9 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     #[tokio::test]
     async fn the_server_runs_from_prepare_to_release() {
         let f = fake();
-        assert!(!f.omni.is_running().await);
+        assert!(!f.omni.is_running());
         f.omni.prepare("mia").await.unwrap();
-        assert!(f.omni.is_running().await);
+        assert!(f.omni.is_running());
         let requests = f.requests();
         assert_eq!(requests[0]["path"], "/v1/audio/voices");
         assert_eq!(requests[0]["ref_text"], "Bonjour.");
@@ -621,7 +702,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         f.omni.prepare("mia").await.unwrap();
         assert_eq!(f.requests().len(), 2);
         f.omni.release().await;
-        assert!(!f.omni.is_running().await);
+        assert!(!f.omni.is_running());
         let down = reqwest::get(f.omni.url("/health")).await;
         assert!(down.is_err(), "the server still answers after release");
     }
@@ -660,6 +741,53 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     }
 
     #[tokio::test]
+    async fn a_release_stops_a_reply_that_waits_for_its_client() {
+        let f = fake();
+        f.omni.prepare("mia").await.unwrap();
+        // A client that never reads: the reply blocks on its second chunk.
+        let (tx, rx) = mpsc::channel(1);
+        let omni = f.omni.clone();
+        let speaking = tokio::spawn(async move { omni.speak("mia", "long", tx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(3), f.omni.release())
+            .await
+            .expect("the release waited for the reply");
+        tokio::time::timeout(Duration::from_secs(3), speaking)
+            .await
+            .expect("the reply kept going after the release")
+            .unwrap();
+        assert!(!f.omni.is_running());
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_answering_is_killed() {
+        let f = fake_with(|mut omni| {
+            omni.piece_timeout = Duration::from_millis(500);
+            omni
+        });
+        f.omni.prepare("mia").await.unwrap();
+        let (_, errors) = f.speak("stall").await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(!f.omni.is_running(), "the stalled server is still held");
+        let down = reqwest::get(f.omni.url("/health")).await;
+        assert!(down.is_err(), "the stalled server still runs");
+    }
+
+    #[tokio::test]
+    async fn an_idle_server_stops() {
+        let f = fake_with(|mut omni| {
+            omni.config.idle = Duration::from_millis(200);
+            omni
+        });
+        tokio::spawn(f.omni.clone().watch_idle());
+        f.omni.prepare("mia").await.unwrap();
+        assert!(f.omni.is_running());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!f.omni.is_running(), "still running after its idle time");
+    }
+
+    #[tokio::test]
     async fn a_server_that_dies_at_start_is_reported() {
         let f = fake();
         let dies = f.dir.path().join("dies");
@@ -675,7 +803,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             format!("{err:#}").contains("exited while starting"),
             "{err:#}"
         );
-        assert!(!omni.is_running().await);
+        assert!(!omni.is_running());
     }
 
     #[test]
