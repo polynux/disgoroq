@@ -105,3 +105,69 @@ func TestSpeechInThePauseAfterAReplyWaitsForItsEnd(t *testing.T) {
 	audio := nextUtterance(t, o, stt)
 	assert.Len(t, audio, 25*320*2, "all the speech of the pause")
 }
+
+// Someone whose turn was transcribed and who goes on talking starts a new turn.
+func TestASpeakerTalksAgainAfterTheirTurn(t *testing.T) {
+	o, stt := orchestratorListening()
+	for i := 0; i < 25; i++ {
+		o.handleAudio("g1", 1, "alice", discordFrame(2000))
+	}
+	nextUtterance(t, o, stt)
+	for i := 0; i < 20; i++ {
+		o.handleAudio("g1", 1, "alice", discordFrame(3000))
+	}
+	audio := nextUtterance(t, o, stt)
+	require.Len(t, audio, 20*320*2, "only the new speech")
+	assert.Equal(t, int16(3000), samplesOf(audio)[0])
+}
+
+// Two people talking in the pause after a reply are each transcribed alone once it is over.
+func TestTwoSpeakersInThePauseAreTranscribedApart(t *testing.T) {
+	o, stt := orchestratorListening()
+	conv := o.sessions["g1"]
+	conv.StateManager = NewVoiceStateManager(100 * time.Millisecond)
+	conv.StateManager.MarkSpeechEnd()
+	for i := 0; i < 25; i++ {
+		o.handleAudio("g1", 1, "alice", discordFrame(2000))
+		o.handleAudio("g1", 2, "bob", discordFrame(-6000))
+	}
+	heard := map[int16]bool{}
+	for range 2 {
+		heard[samplesOf(nextUtterance(t, o, stt))[0]] = true
+	}
+	assert.Equal(t, map[int16]bool{2000: true, -6000: true}, heard)
+}
+
+// A stream that never rises above the VAD threshold, such as a held push-to-talk key, is
+// dropped at VADMaxDurationMs instead of growing for as long as it lasts.
+func TestAStreamWithNoSpeechIsDropped(t *testing.T) {
+	o, _ := orchestratorListening()
+	o.config.Audio.VADMaxDurationMs = 200
+	for i := 0; i < 15; i++ {
+		o.handleAudio("g1", 1, "alice", discordFrame(100))
+	}
+	conv := o.sessions["g1"]
+	conv.mu.Lock()
+	defer conv.mu.Unlock()
+	if turn, ok := conv.speakers[1]; ok {
+		assert.Less(t, turn.audio.Duration(), 200)
+	}
+}
+
+// The bot's state changes while turns are checked: run with -race.
+func TestStateChangesWhileTurnsAreChecked(t *testing.T) {
+	o, _ := orchestratorListening()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			o.transitionState("g1", StateThinking)
+			o.transitionState("g1", StateListening)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		o.endTurns("g1", o.sessions["g1"])
+		o.handleAudio("g1", 1, "alice", discordFrame(100))
+	}
+	<-done
+}

@@ -634,8 +634,8 @@ func (o *Orchestrator) handleAudio(guildID string, ssrc uint32, userID string, a
 			zap.Int("speech_ms", speechMs),
 			zap.Int("silence_ms", silenceMs))
 		go o.processBufferedAudio(guildID, conv, ssrc)
-	case silenceMs >= silenceThresholdMs && hasSpeech:
-		// Very short speech, likely noise
+	case silenceMs >= silenceThresholdMs || bufferMs >= maxDurationMs:
+		// Too little speech (noise), or none, as with a held push-to-talk key
 		delete(conv.speakers, ssrc)
 	}
 }
@@ -793,8 +793,11 @@ func (o *Orchestrator) handleLeave(guildID string) {
 func (o *Orchestrator) transitionState(guildID string, newState AgentState) {
 	o.sessionsMu.Lock()
 	if conv, exists := o.sessions[guildID]; exists {
+		// conv.mu guards State against handleAudio and endTurns.
+		conv.mu.Lock()
 		oldState := conv.State
 		conv.State = newState
+		conv.mu.Unlock()
 		o.manager.SetState(guildID, newState)
 
 		logger.Debug("Voice state transition",
@@ -834,6 +837,8 @@ func (o *Orchestrator) GetState(guildID string) AgentState {
 	o.sessionsMu.RLock()
 	defer o.sessionsMu.RUnlock()
 	if conv, exists := o.sessions[guildID]; exists {
+		conv.mu.Lock()
+		defer conv.mu.Unlock()
 		return conv.State
 	}
 	return StateIdle
