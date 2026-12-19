@@ -398,6 +398,9 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 			zap.Error(err),
 			zap.String("guild_id", guildID))
 
+		if ctx.Err() != nil {
+			return err // the bot left, or the turn timed out
+		}
 		// Fallback to text
 		fallbackMsg := "Désolé, j'ai eu un problème technique..."
 		return o.manager.SendTextFallback(context.Background(), guildID, fallbackMsg)
@@ -449,7 +452,8 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 		if o.talkedOver(conv) {
 			return dropped("people spoke while it was prepared")
 		}
-		if o.sendTTSFallback(guildID, reply) {
+		// After a leave, the guild's text channel may belong to a later session.
+		if conv.ctx.Err() == nil && o.sendTTSFallback(guildID, reply) {
 			// The text stands for the reply: the pause and the cooldown follow it too.
 			o.rememberReply(guildID, conv, botID, reply)
 			o.endSpeech(guildID)
@@ -459,7 +463,7 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 	if why := o.awaitReplySlot(ctx, conv); why != "" {
 		return dropped(why)
 	}
-	said, err := o.playReply(ctx, guildID, reply, audio)
+	said, err := o.playReply(ctx, conv, guildID, reply, audio)
 	if said {
 		o.rememberReply(guildID, conv, botID, reply)
 	}
@@ -540,9 +544,15 @@ func (o *Orchestrator) rememberReply(guildID string, conv *VoiceConversation, bo
 // playReply plays a prepared reply's audio, and posts its text with AlwaysSendText. It reports
 // whether the reply reached people, as audio or text: only then does the pause after a reply
 // and the cooldown follow.
-func (o *Orchestrator) playReply(ctx context.Context, guildID, text string, audio []byte) (said bool, err error) {
+//
+// A leave during playback ends conv: the guild's session, if any, is then a later one, which
+// it leaves alone.
+func (o *Orchestrator) playReply(ctx context.Context, conv *VoiceConversation, guildID, text string, audio []byte) (said bool, err error) {
 	o.transitionState(guildID, StateSpeaking)
 	defer func() {
+		if conv.ctx.Err() != nil {
+			return
+		}
 		if said {
 			o.endSpeech(guildID)
 		} else {
@@ -563,7 +573,8 @@ func (o *Orchestrator) playReply(ctx context.Context, guildID, text string, audi
 		logger.Error("Failed to play audio",
 			zap.Error(err),
 			zap.String("guild_id", guildID))
-		return posted || o.sendTTSFallback(guildID, text), fmt.Errorf("audio playback failed: %w", err)
+		return posted || (conv.ctx.Err() == nil && o.sendTTSFallback(guildID, text)),
+			fmt.Errorf("audio playback failed: %w", err)
 	}
 	return true, nil
 }

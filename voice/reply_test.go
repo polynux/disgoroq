@@ -58,16 +58,20 @@ func (s *scriptedSTT) Transcribe(ctx context.Context, audio []byte) (string, err
 }
 func (s *scriptedSTT) Close() error { return nil }
 
-// numberedChat answers "réponse 1", "réponse 2"...
+// numberedChat answers "réponse 1", "réponse 2"..., or replies[i] for the turns it has.
 type numberedChat struct {
-	mu    sync.Mutex
-	turns int
+	mu      sync.Mutex
+	turns   int
+	replies []string
 }
 
 func (c *numberedChat) Chat(ctx context.Context, req *ai.ChatRequest) (*ai.ChatResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.turns++
+	if c.turns <= len(c.replies) {
+		return &ai.ChatResponse{Content: c.replies[c.turns-1]}, nil
+	}
 	return &ai.ChatResponse{Content: fmt.Sprintf("réponse %d", c.turns)}, nil
 }
 
@@ -142,6 +146,16 @@ func orchestratorReplying(t *testing.T, stt *scriptedSTT, tts *echoTTS, gapMs, c
 func say(o *Orchestrator, ssrc uint32, user string, frames int) {
 	for range frames {
 		o.handleAudio("g1", ssrc, user, discordFrame(8000))
+	}
+}
+
+// listening waits until the bot listens again, after a reply it failed to say.
+func listening(t *testing.T, o *Orchestrator) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for o.GetState("g1") != StateListening {
+		require.True(t, time.Now().Before(deadline), "the bot never listened again")
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -286,6 +300,7 @@ func TestATextFallbackStartsTheCooldown(t *testing.T) {
 		require.True(t, time.Now().Before(eventually), "speech synthesis was never tried")
 		time.Sleep(10 * time.Millisecond)
 	}
+	listening(t, o)
 	say(o, 2, "bob", 10)
 
 	p := nextPlayed(t, plays)
@@ -349,6 +364,7 @@ func TestAReplyNeitherSpokenNorPostedIsNotRemembered(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "speech synthesis was never tried")
 		time.Sleep(10 * time.Millisecond)
 	}
+	listening(t, o)
 	say(o, 2, "bob", 10)
 
 	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text, "held by a cooldown from a reply nobody got")
@@ -379,6 +395,7 @@ func TestAReplyThatFailsToPlayIsNotSaid(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the first reply was never played")
 	}
+	listening(t, o)
 	say(o, 2, "bob", 10)
 
 	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text, "held by a cooldown from a reply nobody got")
@@ -400,4 +417,53 @@ func TestALeaveEndsTheTurnUnderWay(t *testing.T) {
 		t.Fatalf("%q played after the leave", p.text)
 	case <-time.After(400 * time.Millisecond):
 	}
+}
+
+// An emoji-only reply people talked over is dropped like any other, from the history too.
+func TestAnEmojiReplyPeopleTalkedOverIsNotRemembered(t *testing.T) {
+	stt := &scriptedSTT{texts: []string{"salut", "attends"}, held: newStage()}
+	o, plays := orchestratorReplying(t, stt, &echoTTS{}, 50, 0)
+	o.aiService = &numberedChat{replies: []string{"😂"}}
+
+	say(o, 1, "alice", 10)
+	<-stt.held.entered
+	say(o, 2, "bob", 10)
+	close(stt.held.release)
+
+	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text)
+	historyBecomes(t, o, []string{"salut", "attends", "réponse 2"})
+}
+
+// A leave during playback ends that turn: a session joined after it gets neither its text
+// nor its cooldown.
+func TestATurnEndedByALeaveLeavesTheNextSessionAlone(t *testing.T) {
+	o, _ := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut"}}, &echoTTS{}, 0, 0)
+	posted := o.manager.client.Rest.(*recordingRest)
+	playing, release := make(chan struct{}), make(chan struct{})
+	o.playAudio = func(ctx context.Context, guildID string, pcm []byte, sampleRate int) error {
+		close(playing)
+		<-release
+		return errors.New("voice connection closed")
+	}
+
+	say(o, 1, "alice", 10)
+	select {
+	case <-playing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reply was never played")
+	}
+	o.handleLeave("g1")
+	o.sessionsMu.Lock()
+	next := o.newConversation("g1", "111")
+	next.State = StateThinking // preparing its own first reply
+	o.sessions["g1"] = next
+	o.sessionsMu.Unlock()
+	close(release)
+	time.Sleep(200 * time.Millisecond)
+
+	assert.Empty(t, posted.posted, "the old reply was posted into the new session")
+	next.mu.Lock()
+	defer next.mu.Unlock()
+	assert.True(t, next.lastReplyEnd.IsZero(), "the new session got the old reply's cooldown")
+	assert.Equal(t, StateThinking, next.State, "the old turn changed the new session's state")
 }
