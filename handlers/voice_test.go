@@ -502,3 +502,23 @@ func TestAJoinIsRegisteredBeforeItsEventIsHandled(t *testing.T) {
 		t.Fatal("a leave handled right after the arrival would find no join to cancel")
 	}
 }
+
+// A join while the bot is in voice is refused: switching would close the old connection on
+// the caller's goroutine, the gateway's for the auto-join.
+func TestAJoinWhileInVoiceIsRefused(t *testing.T) {
+	vb := joinedVoiceBot(t)
+
+	_, err := vb.orch.GetManager().BeginJoin(context.Background(), testGuild.String(), testOtherVoice.String(), "")
+
+	if !errors.Is(err, voicepkg.ErrAlreadyConnected) {
+		t.Fatalf("BeginJoin() while in voice = %v, want ErrAlreadyConnected", err)
+	}
+	if channel, _ := vb.orch.GetManager().ChannelID(testGuild.String()); channel != testAutoJoin.String() {
+		t.Fatalf("the bot is in %s, want %s", channel, testAutoJoin)
+	}
+	select {
+	case <-vb.voice.conn(t, 0).closed:
+		t.Fatal("the connection was closed")
+	default:
+	}
+}
