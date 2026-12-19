@@ -50,7 +50,7 @@ pub struct Voice {
 
 /// Spoken once per voice at load time to measure how loud it is (about 10 s). A single sentence
 /// varied by 2 to 3 dB from reply to reply: three kinds of sentences average that out.
-const CALIBRATION_TEXT: &str = "Bonjour à tous, ceci est une phrase pour régler le volume de cette voix. \
+pub(crate) const CALIBRATION_TEXT: &str = "Bonjour à tous, ceci est une phrase pour régler le volume de cette voix. \
      Tu viens jouer ce soir avec nous, ou tu as encore du travail ? \
      Franchement, c'était la meilleure partie de la semaine, on recommence demain !";
 
@@ -104,6 +104,8 @@ pub struct Engine {
     /// The loudness every voice is brought to, in LUFS.
     target_lufs: f32,
     llm: Option<Llm>,
+    /// OmniVoice voices, spoken by a child server that runs only while needed.
+    omni: Option<Arc<crate::omnivoice::Omni>>,
 }
 
 impl Engine {
@@ -121,7 +123,20 @@ impl Engine {
             stt: stt.map(Arc::new),
             target_lufs,
             llm,
+            omni: None,
         }
+    }
+
+    /// Serves the OmniVoice voices too, by name, beside the Pocket TTS ones.
+    pub fn with_omni(mut self, omni: Arc<crate::omnivoice::Omni>) -> Self {
+        self.omni = Some(omni);
+        self
+    }
+
+    /// The OmniVoice engine when `name` is one of its voices.
+    fn omni_voice(&self, name: Option<&str>) -> Option<Arc<crate::omnivoice::Omni>> {
+        let omni = self.omni.as_ref()?;
+        name.filter(|n| omni.has(n)).map(|_| omni.clone())
     }
 
     fn voices(&self) -> Arc<EngineVoices> {
@@ -183,6 +198,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/stt", post(stt_once))
         .route("/v1/stt/stream", get(stt_stream))
         .route("/api/generate", post(ollama_generate))
+        .route("/v1/voice/prepare", post(voice_prepare))
+        .route("/v1/voice/release", post(voice_release))
         .with_state(engine)
 }
 
@@ -192,6 +209,11 @@ pub struct Health {
     pub voices: Vec<String>,
     pub default_voice: String,
     pub stt: bool,
+    /// OmniVoice voices, and whether their server runs (holds GPU memory) now.
+    #[serde(default)]
+    pub omni_voices: Vec<String>,
+    #[serde(default)]
+    pub omni_running: bool,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +241,62 @@ async fn health(State(engine): State<Arc<Engine>>) -> Json<Health> {
         voices: voices.names().into_iter().map(String::from).collect(),
         default_voice: voices.default_name().to_string(),
         stt: engine.stt.is_some(),
+        omni_voices: engine
+            .omni
+            .as_ref()
+            .map(|o| o.voice_names())
+            .unwrap_or_default(),
+        omni_running: match &engine.omni {
+            Some(omni) => omni.is_running().await,
+            None => false,
+        },
     })
+}
+
+#[derive(Deserialize)]
+struct VoicePrepareRequest {
+    voice: String,
+}
+
+/// Gets a voice ready to speak: for an OmniVoice voice, starts its server and registers the
+/// voice, so that the first reply comes without the model load. Pocket TTS voices are always
+/// ready. The bot calls it when it joins a voice channel.
+async fn voice_prepare(
+    State(engine): State<Arc<Engine>>,
+    request: Result<Json<VoicePrepareRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    if let Some(omni) = engine.omni_voice(Some(&request.voice)) {
+        return match omni.prepare(&request.voice).await {
+            Ok(()) => {
+                Json(serde_json::json!({ "voice": request.voice, "ready": true })).into_response()
+            }
+            Err(e) => {
+                log::error!("Preparing OmniVoice voice {}: {e:#}", request.voice);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response()
+            }
+        };
+    }
+    if engine.voices().get(Some(&request.voice)).is_some() {
+        return Json(serde_json::json!({ "voice": request.voice, "ready": true })).into_response();
+    }
+    bad_request(format!("unknown voice {:?}", request.voice))
+}
+
+/// Frees what the voices hold on the GPU (the OmniVoice server). The bot calls it when it
+/// leaves its last voice channel; the next prepare or reply starts the server again.
+async fn voice_release(State(engine): State<Arc<Engine>>) -> Response {
+    if let Some(omni) = &engine.omni {
+        omni.release().await;
+    }
+    Json(serde_json::json!({ "released": true })).into_response()
 }
 
 /// What the bot sends Ollama for a completion; other fields are ignored.
@@ -482,9 +559,20 @@ async fn tts(
     if request.text.chars().count() > MAX_TEXT_CHARS {
         return bad_request(format!("text is longer than {MAX_TEXT_CHARS} characters"));
     }
+    let voice_name = request.voice.as_deref().filter(|v| !v.is_empty());
+    if let Some(omni) = engine.omni_voice(voice_name) {
+        let text = crate::normalize::normalize(&request.text);
+        if text.is_empty() {
+            return bad_request("nothing to say once normalized");
+        }
+        let name = voice_name.expect("an OmniVoice voice is named").to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        tokio::spawn(async move { omni.speak(&name, &text, tx).await });
+        return pcm_response(crate::omnivoice::SAMPLE_RATE, rx);
+    }
     let voices = engine.voices();
     // An empty voice name asks for the default voice, as no name does.
-    let Some(voice) = voices.get(request.voice.as_deref().filter(|v| !v.is_empty())) else {
+    let Some(voice) = voices.get(voice_name) else {
         return bad_request(format!(
             "unknown voice {:?}, available: {:?}",
             request.voice.unwrap_or_default(),
@@ -533,6 +621,14 @@ async fn tts(
         }
     });
 
+    pcm_response(sample_rate, rx)
+}
+
+/// A streamed reply of raw s16le mono PCM at `sample_rate`.
+fn pcm_response(
+    sample_rate: usize,
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+) -> Response {
     Response::builder()
         .header(
             header::CONTENT_TYPE,

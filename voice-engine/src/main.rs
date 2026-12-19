@@ -6,6 +6,7 @@ mod bench;
 mod llm;
 mod loudness;
 mod normalize;
+mod omnivoice;
 mod pcm;
 mod stt;
 mod voices;
@@ -63,7 +64,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve the HTTP API to the bot.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Time to first audio and real-time factor on fixed French sentences.
     Bench(BenchArgs),
     /// Clone a voice from an audio clip into a .safetensors voice file (needs the gated
@@ -136,6 +137,81 @@ struct ServeArgs {
     /// CPU threads of the speech-to-text model.
     #[arg(long, env = "VOICE_ENGINE_STT_THREADS", default_value_t = 4)]
     stt_threads: i32,
+    #[command(flatten)]
+    omni: OmniArgs,
+}
+
+/// OmniVoice voices, spoken by omnivoice.cpp's tts-server run as a child process while needed.
+#[derive(Args)]
+struct OmniArgs {
+    /// omnivoice.cpp's tts-server binary. Without it there are no OmniVoice voices.
+    #[arg(long, env = "VOICE_ENGINE_OMNIVOICE_SERVER", value_parser = optional_path,
+          default_value = "", hide_default_value = true)]
+    omnivoice_server: OptionalPath,
+    /// OmniVoice base model GGUF (Q8_0 suits a GTX 1060).
+    #[arg(long, env = "VOICE_ENGINE_OMNIVOICE_MODEL", value_parser = optional_path,
+          default_value = "", hide_default_value = true)]
+    omnivoice_model: OptionalPath,
+    /// OmniVoice codec GGUF (omnivoice-tokenizer-F32.gguf).
+    #[arg(long, env = "VOICE_ENGINE_OMNIVOICE_CODEC", value_parser = optional_path,
+          default_value = "", hide_default_value = true)]
+    omnivoice_codec: OptionalPath,
+    /// Directory of OmniVoice voices: <name>.wav (10 to 20 s of the speaker) and its
+    /// transcript <name>.txt.
+    #[arg(
+        long = "omnivoice-voices-dir",
+        env = "VOICE_ENGINE_OMNIVOICE_VOICES_DIR",
+        default_value = "omnivoices"
+    )]
+    omnivoice_voices_dir: PathBuf,
+    /// Loopback port of the server.
+    #[arg(
+        long = "omnivoice-port",
+        env = "VOICE_ENGINE_OMNIVOICE_PORT",
+        default_value_t = 8896
+    )]
+    omnivoice_port: u16,
+    /// MaskGIT steps per piece of a reply (more is slower and a little cleaner).
+    #[arg(long, env = "VOICE_ENGINE_OMNIVOICE_STEPS", default_value_t = 32,
+          value_parser = clap::value_parser!(u8).range(1..=64))]
+    omnivoice_steps: u8,
+    /// MaskGIT steps of a reply's first piece, so that the voice starts sooner.
+    #[arg(long, env = "VOICE_ENGINE_OMNIVOICE_FIRST_STEPS", default_value_t = 16,
+          value_parser = clap::value_parser!(u8).range(1..=64))]
+    omnivoice_first_steps: u8,
+    /// The server stops after this many seconds without a prepare or speech, freeing the GPU.
+    #[arg(
+        long = "omnivoice-idle-secs",
+        env = "VOICE_ENGINE_OMNIVOICE_IDLE_SECS",
+        default_value_t = 900
+    )]
+    omnivoice_idle_secs: u64,
+}
+
+impl OmniArgs {
+    /// The OmniVoice config, or None without a server binary.
+    fn config(&self, target_lufs: f32) -> Result<Option<omnivoice::OmniConfig>> {
+        let Some(server) = self.omnivoice_server.0.clone() else {
+            return Ok(None);
+        };
+        let (Some(model), Some(codec)) = (
+            self.omnivoice_model.0.clone(),
+            self.omnivoice_codec.0.clone(),
+        ) else {
+            anyhow::bail!("--omnivoice-server needs --omnivoice-model and --omnivoice-codec")
+        };
+        Ok(Some(omnivoice::OmniConfig {
+            server,
+            model,
+            codec,
+            voices_dir: self.omnivoice_voices_dir.clone(),
+            port: self.omnivoice_port,
+            steps: self.omnivoice_steps,
+            first_steps: self.omnivoice_first_steps,
+            idle: std::time::Duration::from_secs(self.omnivoice_idle_secs),
+            target_lufs,
+        }))
+    }
 }
 
 #[derive(Args)]
@@ -240,13 +316,25 @@ fn serve(args: ServeArgs) -> Result<()> {
             })
         })
         .transpose()?;
-    let engine = Arc::new(api::Engine::new(model, voices, stt, args.loudness, llm));
+    let omni = args.omni.config(args.loudness)?.map(|config| {
+        let omni = Arc::new(omnivoice::Omni::new(config));
+        log::info!("OmniVoice voices: {:?}", omni.voice_names());
+        omni
+    });
+    let mut engine = api::Engine::new(model, voices, stt, args.loudness, llm);
+    if let Some(omni) = &omni {
+        engine = engine.with_omni(omni.clone());
+    }
+    let engine = Arc::new(engine);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
         log::info!("Serving on http://{}", listener.local_addr()?);
+        if let Some(omni) = omni {
+            tokio::spawn(omni.watch_idle());
+        }
         if args.voices_poll_ms > 0 {
             let every = std::time::Duration::from_millis(args.voices_poll_ms);
             tokio::spawn(engine.clone().watch_voices(voice_dir, every));
@@ -282,7 +370,7 @@ fn main() -> ExitCode {
         xn::set_num_threads(DEFAULT_NUM_THREADS.min(cpus));
     }
     let result = match cli.command {
-        Command::Serve(args) => serve(args),
+        Command::Serve(args) => serve(*args),
         Command::Bench(args) => bench(args),
         Command::ExportVoice(args) => export_voice(args),
     };
@@ -303,12 +391,78 @@ mod tests {
         let argv = ["voice-engine", "serve", "--voices-dir", "voices"];
         let cli = Cli::try_parse_from(argv.iter().chain(extra)).expect("arguments parse");
         match cli.command {
-            Command::Serve(args) => args,
+            Command::Serve(args) => *args,
             _ => unreachable!("parsed a serve command"),
         }
     }
 
     // Compose passes `${VAR:-}` as an empty value: the model stays off instead of failing to start.
+    #[test]
+    fn omnivoice_is_off_without_a_server_and_needs_its_models() {
+        assert!(serve_args(&[]).omni.config(-16.0).unwrap().is_none());
+        assert!(
+            serve_args(&["--omnivoice-server", ""])
+                .omni
+                .config(-16.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            serve_args(&["--omnivoice-server", "tts-server"])
+                .omni
+                .config(-16.0)
+                .is_err()
+        );
+        let config = serve_args(&[
+            "--omnivoice-server",
+            "tts-server",
+            "--omnivoice-model",
+            "m.gguf",
+            "--omnivoice-codec",
+            "c.gguf",
+        ])
+        .omni
+        .config(-16.0)
+        .unwrap()
+        .expect("configured");
+        assert_eq!(
+            (config.steps, config.first_steps, config.port),
+            (32, 16, 8896)
+        );
+        // Its options sit beside the engine's own --voices-dir and --port.
+        let args = serve_args(&[
+            "--port",
+            "9000",
+            "--omnivoice-server",
+            "s",
+            "--omnivoice-model",
+            "m",
+            "--omnivoice-codec",
+            "c",
+            "--omnivoice-voices-dir",
+            "omni",
+            "--omnivoice-port",
+            "9001",
+        ]);
+        let config = args.omni.config(-16.0).unwrap().expect("configured");
+        assert_eq!((args.port, config.port), (9000, 9001));
+        assert_eq!(args.voices_dir, std::path::PathBuf::from("voices"));
+        assert_eq!(config.voices_dir, std::path::PathBuf::from("omni"));
+        let argv = [
+            "voice-engine",
+            "serve",
+            "--voices-dir",
+            "v",
+            "--omnivoice-first-steps",
+        ];
+        for bad in ["0", "65"] {
+            assert!(
+                Cli::try_parse_from(argv.iter().chain(&[bad])).is_err(),
+                "{bad} steps accepted"
+            );
+        }
+    }
+
     #[test]
     fn empty_model_paths_leave_the_models_off() {
         let args = serve_args(&["--stt-dir", "", "--llm-model", ""]);

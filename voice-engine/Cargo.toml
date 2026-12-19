@@ -17,6 +17,7 @@ ptts = { git = "https://github.com/gabrieldemarmiesse/xn-ptts", rev = "7efa26973
 xn = "0.2.11"
 
 anyhow = "1"
+base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 half = "2"
@@ -38,7 +39,7 @@ sha2 = "0.10"
 symphonia = { version = "0.5.3", features = ["all"] }
 tempfile = "3"
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "process", "time", "io-util"] }
 tokio-stream = "0.1"
 
 [features]
