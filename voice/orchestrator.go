@@ -70,7 +70,9 @@ type VoiceConversation struct {
 	TextChannelID string
 	State         AgentState
 	LastActivity  time.Time
-	CancelFunc    context.CancelFunc
+	// ctx ends with the session (CancelFunc, on leave): a turn under way stops with it.
+	ctx        context.Context
+	CancelFunc context.CancelFunc
 
 	// History tracks voice conversation messages for context
 	History *VoiceHistoryManager
@@ -113,7 +115,10 @@ func (o *Orchestrator) newConversation(guildID, textChannelID string) *VoiceConv
 	if maxHistoryLength <= 0 {
 		maxHistoryLength = 10
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &VoiceConversation{
+		ctx:           ctx,
+		CancelFunc:    cancel,
 		GuildID:       guildID,
 		TextChannelID: textChannelID,
 		State:         StateListening,
@@ -419,11 +424,6 @@ const (
 // awaitReplySlot). A reply people talked over is dropped, from the history too: the next turn
 // answers what they said as well.
 func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *VoiceConversation, botID, reply string) error {
-	ttsText := o.limitTTSText(SpeechText(reply))
-	if ttsText == "" {
-		o.rememberReply(guildID, conv, botID, reply)
-		return nil
-	}
 	dropped := func(why string) error {
 		logger.Info("Voice reply dropped: "+why,
 			zap.String("guild_id", guildID),
@@ -432,6 +432,11 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 	}
 	if o.talkedOver(conv) {
 		return dropped("people spoke while it was prepared")
+	}
+	ttsText := o.limitTTSText(SpeechText(reply))
+	if ttsText == "" {
+		o.rememberReply(guildID, conv, botID, reply)
+		return nil
 	}
 	ttsCtx, ttsCancel := context.WithTimeout(ctx, 60*time.Second)
 	audio, err := o.ttsClient.Generate(ttsCtx, o.ttsRequest(ttsText))
@@ -454,8 +459,11 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 	if why := o.awaitReplySlot(ctx, conv); why != "" {
 		return dropped(why)
 	}
-	o.rememberReply(guildID, conv, botID, reply)
-	return o.playReply(ctx, guildID, reply, audio)
+	said, err := o.playReply(ctx, guildID, reply, audio)
+	if said {
+		o.rememberReply(guildID, conv, botID, reply)
+	}
+	return err
 }
 
 // awaitReplySlot waits until a prepared reply may play: nobody has spoken for the reply gap,
@@ -468,6 +476,9 @@ func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversati
 	ticker := time.NewTicker(replySlotPoll)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return "the turn ended (timeout, or the bot left)"
+		}
 		live := o.configRuntime.Current().Voice
 		gap := time.Duration(live.ReplyGapMs) * time.Millisecond
 		cooldown := time.Duration(live.ReplyCooldownMs) * time.Millisecond
@@ -487,7 +498,6 @@ func (o *Orchestrator) awaitReplySlot(ctx context.Context, conv *VoiceConversati
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			return "the turn timed out"
 		}
 	}
 }
@@ -527,25 +537,35 @@ func (o *Orchestrator) rememberReply(guildID string, conv *VoiceConversation, bo
 	}()
 }
 
-// playReply plays a prepared reply's audio, and posts its text with AlwaysSendText.
-func (o *Orchestrator) playReply(ctx context.Context, guildID, text string, audio []byte) error {
+// playReply plays a prepared reply's audio, and posts its text with AlwaysSendText. It reports
+// whether the reply reached people, as audio or text: only then does the pause after a reply
+// and the cooldown follow.
+func (o *Orchestrator) playReply(ctx context.Context, guildID, text string, audio []byte) (said bool, err error) {
 	o.transitionState(guildID, StateSpeaking)
-	defer o.endSpeech(guildID)
+	defer func() {
+		if said {
+			o.endSpeech(guildID)
+		} else {
+			o.transitionState(guildID, StateListening)
+		}
+	}()
+	posted := false
 	if o.config.TTS.AlwaysSendText {
 		if err := o.manager.SendTextFallback(context.Background(), guildID, text); err != nil {
 			logger.Warn("Failed to send text fallback",
 				zap.String("guild_id", guildID),
 				zap.Error(err))
+		} else {
+			posted = true
 		}
 	}
 	if err := o.playAudio(ctx, guildID, audio, o.config.TTS.SampleRate); err != nil {
 		logger.Error("Failed to play audio",
 			zap.Error(err),
 			zap.String("guild_id", guildID))
-		o.sendTTSFallback(guildID, text)
-		return fmt.Errorf("audio playback failed: %w", err)
+		return posted || o.sendTTSFallback(guildID, text), fmt.Errorf("audio playback failed: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // endSpeech returns to listening once the bot has spoken, and starts the pause after a reply.
@@ -826,7 +846,8 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 	// From here to the reply, what people say is kept for the next turn and can drop the reply.
 	o.transitionState(guildID, StateThinking)
 	defer func() {
-		if o.GetState(guildID) == StateThinking {
+		// After a leave, the guild's conversation, if any, is a new one.
+		if conv.ctx.Err() == nil && o.GetState(guildID) == StateThinking {
 			o.transitionState(guildID, StateListening)
 		}
 	}()
@@ -861,7 +882,7 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 	}
 
 	// One bound for the whole turn: STT, AI, TTS, the wait for a quiet channel and playback.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(conv.ctx, 2*time.Minute)
 	defer cancel()
 
 	text, err := o.sttClient.Transcribe(ctx, sttAudio)

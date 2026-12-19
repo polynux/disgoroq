@@ -156,6 +156,19 @@ func nextPlayed(t *testing.T, plays chan played) played {
 	}
 }
 
+// historyBecomes waits until the voice history is want: a reply joins it once played.
+func historyBecomes(t *testing.T, o *Orchestrator, want []string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !assert.ObjectsAreEqual(want, historyTexts(o)) {
+		if time.Now().After(deadline) {
+			assert.Equal(t, want, historyTexts(o))
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func historyTexts(o *Orchestrator) []string {
 	var texts []string
 	for _, m := range o.sessions["g1"].History.GetHistory() {
@@ -177,7 +190,7 @@ func TestAReplyWaitsForAQuietChannel(t *testing.T) {
 
 	p := nextPlayed(t, plays)
 	assert.Equal(t, "réponse 1", p.text)
-	assert.GreaterOrEqual(t, p.at.Sub(hm), 250*time.Millisecond, "played before the channel was quiet")
+	assert.GreaterOrEqual(t, p.at.Sub(hm), 290*time.Millisecond, "played before the channel was quiet")
 }
 
 // Someone speaking while the reply is prepared drops it: the next reply answers both.
@@ -205,7 +218,7 @@ func TestSpeechWhileAReplyIsPreparedDropsIt(t *testing.T) {
 				t.Fatalf("%q played too", p.text)
 			case <-time.After(300 * time.Millisecond):
 			}
-			assert.Equal(t, []string{"salut", "et toi", "réponse 2"}, historyTexts(o))
+			historyBecomes(t, o, []string{"salut", "et toi", "réponse 2"})
 		})
 	}
 }
@@ -300,7 +313,7 @@ func TestTwoTurnsSpokenOverAReplyGetOneAnswer(t *testing.T) {
 		t.Fatalf("%q played too", p.text)
 	case <-time.After(300 * time.Millisecond):
 	}
-	assert.Equal(t, []string{"salut", "moi aussi", "et moi", "réponse 3"}, historyTexts(o))
+	historyBecomes(t, o, []string{"salut", "moi aussi", "et moi", "réponse 3"})
 }
 
 // A reply people talked over is not posted as text when its speech synthesis fails.
@@ -315,8 +328,8 @@ func TestAFailedReplyPeopleTalkedOverIsNotPosted(t *testing.T) {
 	close(tts.held.release)
 
 	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text)
+	historyBecomes(t, o, []string{"salut", "attends", "réponse 2"})
 	assert.Empty(t, posted.posted)
-	assert.Equal(t, []string{"salut", "attends", "réponse 2"}, historyTexts(o))
 }
 
 // When speech synthesis fails and no text is posted instead, nothing counts as said.
@@ -339,4 +352,52 @@ func TestAReplyNeitherSpokenNorPostedIsNotRemembered(t *testing.T) {
 	say(o, 2, "bob", 10)
 
 	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text, "held by a cooldown from a reply nobody got")
+	assert.NotContains(t, historyTexts(o), "réponse 1")
+}
+
+// A reply whose playback fails, with no text posted instead, reached nobody: it is not
+// remembered and starts no cooldown.
+func TestAReplyThatFailsToPlayIsNotSaid(t *testing.T) {
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut", "ça va"}}, &echoTTS{}, 0, 60000)
+	o.config.TTS.FallbackToText = false
+	play := o.playAudio
+	failed := make(chan struct{})
+	var once sync.Once
+	o.playAudio = func(ctx context.Context, guildID string, pcm []byte, sampleRate int) error {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(failed)
+			return errors.New("no voice connection")
+		}
+		return play(ctx, guildID, pcm, sampleRate)
+	}
+
+	say(o, 1, "alice", 10)
+	select {
+	case <-failed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first reply was never played")
+	}
+	say(o, 2, "bob", 10)
+
+	assert.Equal(t, "réponse 2", nextPlayed(t, plays).text, "held by a cooldown from a reply nobody got")
+	historyBecomes(t, o, []string{"salut", "ça va", "réponse 2"})
+}
+
+// A leave ends the turn under way: its reply is not played afterwards.
+func TestALeaveEndsTheTurnUnderWay(t *testing.T) {
+	tts := &echoTTS{held: newStage()}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut"}}, tts, 0, 0)
+
+	say(o, 1, "alice", 10)
+	<-tts.held.entered
+	o.handleLeave("g1")
+	close(tts.held.release)
+
+	select {
+	case p := <-plays:
+		t.Fatalf("%q played after the leave", p.text)
+	case <-time.After(400 * time.Millisecond):
+	}
 }
