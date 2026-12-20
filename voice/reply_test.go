@@ -46,12 +46,16 @@ type scriptedSTT struct {
 	texts []string
 	calls int
 	held  *stage
+	err   error // returned by every transcription, when set
 }
 
 func (s *scriptedSTT) Transcribe(ctx context.Context, audio []byte) (string, error) {
 	s.held.hold()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.err != nil {
+		return "", s.err
+	}
 	text := s.texts[s.calls%len(s.texts)]
 	s.calls++
 	return text, nil
@@ -63,11 +67,17 @@ type numberedChat struct {
 	mu      sync.Mutex
 	turns   int
 	replies []string
+	held    *stage
+	err     error // returned by every answer, when set
 }
 
 func (c *numberedChat) Chat(ctx context.Context, req *ai.ChatRequest) (*ai.ChatResponse, error) {
+	c.held.hold()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil, c.err
+	}
 	c.turns++
 	if c.turns <= len(c.replies) {
 		return &ai.ChatResponse{Content: c.replies[c.turns-1]}, nil
@@ -434,36 +444,54 @@ func TestAnEmojiReplyPeopleTalkedOverIsNotRemembered(t *testing.T) {
 	historyBecomes(t, o, []string{"salut", "attends", "réponse 2"})
 }
 
-// A leave during playback ends that turn: a session joined after it gets neither its text
-// nor its cooldown.
+// A leave ends the turn under way at any step: whatever that step then fails with, the turn
+// posts nothing into a session joined after it and leaves its state and cooldown alone.
 func TestATurnEndedByALeaveLeavesTheNextSessionAlone(t *testing.T) {
-	o, _ := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut"}}, &echoTTS{}, 0, 0)
-	posted := o.manager.client.Rest.(*recordingRest)
-	playing, release := make(chan struct{}), make(chan struct{})
-	o.playAudio = func(ctx context.Context, guildID string, pcm []byte, sampleRate int) error {
-		close(playing)
-		<-release
-		return errors.New("voice connection closed")
-	}
+	for _, step := range []string{"transcription", "model", "empty answer", "speech synthesis", "playback"} {
+		t.Run(step, func(t *testing.T) {
+			stt := &scriptedSTT{texts: []string{"salut"}}
+			chat := &numberedChat{}
+			tts := &echoTTS{}
+			o, _ := orchestratorReplying(t, stt, tts, 0, 0)
+			o.aiService = chat
+			posted := o.manager.client.Rest.(*recordingRest)
+			held := newStage()
+			switch step {
+			case "transcription":
+				stt.held, stt.err = held, ErrSTTUnavailable
+			case "model":
+				chat.held, chat.err = held, errors.New("model down")
+			case "empty answer":
+				chat.held, chat.replies = held, []string{""}
+			case "speech synthesis":
+				tts.held, tts.failFirst = held, true
+			case "playback":
+				o.playAudio = func(ctx context.Context, guildID string, pcm []byte, sampleRate int) error {
+					held.hold()
+					return errors.New("voice connection closed")
+				}
+			}
 
-	say(o, 1, "alice", 10)
-	select {
-	case <-playing:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the reply was never played")
-	}
-	o.handleLeave("g1")
-	o.sessionsMu.Lock()
-	next := o.newConversation("g1", "111")
-	next.State = StateThinking // preparing its own first reply
-	o.sessions["g1"] = next
-	o.sessionsMu.Unlock()
-	close(release)
-	time.Sleep(200 * time.Millisecond)
+			say(o, 1, "alice", 10)
+			select {
+			case <-held.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("the turn never reached its %s", step)
+			}
+			o.handleLeave("g1")
+			o.sessionsMu.Lock()
+			next := o.newConversation("g1", "111")
+			next.State = StateThinking // preparing its own first reply
+			o.sessions["g1"] = next
+			o.sessionsMu.Unlock()
+			close(held.release)
+			time.Sleep(200 * time.Millisecond)
 
-	assert.Empty(t, posted.posted, "the old reply was posted into the new session")
-	next.mu.Lock()
-	defer next.mu.Unlock()
-	assert.True(t, next.lastReplyEnd.IsZero(), "the new session got the old reply's cooldown")
-	assert.Equal(t, StateThinking, next.State, "the old turn changed the new session's state")
+			assert.Empty(t, posted.posted, "the old turn posted into the new session")
+			next.mu.Lock()
+			defer next.mu.Unlock()
+			assert.True(t, next.lastReplyEnd.IsZero(), "the new session got the old reply's cooldown")
+			assert.Equal(t, StateThinking, next.State, "the old turn changed the new session's state")
+		})
+	}
 }

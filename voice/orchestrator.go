@@ -407,6 +407,9 @@ func (o *Orchestrator) ProcessVoiceInput(ctx context.Context, userID, guildID, t
 	}
 
 	if response.Content == "" {
+		if ctx.Err() != nil {
+			return nil // the bot left, or the turn timed out
+		}
 		return o.manager.SendTextFallback(context.Background(), guildID, "Euh... je n'ai rien à dire...")
 	}
 
@@ -903,7 +906,8 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 			zap.Error(err))
 
 		// Check if STT is unavailable
-		if errors.Is(err, ErrSTTUnavailable) {
+		// Not after a leave: the guild's text channel may belong to a later session.
+		if errors.Is(err, ErrSTTUnavailable) && ctx.Err() == nil {
 			_ = o.manager.SendTextFallback(context.Background(), guildID,
 				"Je n'arrive pas à comprendre ce que tu dis. Peux-tu répéter?")
 		}
