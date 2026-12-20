@@ -74,7 +74,7 @@ func (c *ProviderChain) Chat(ctx context.Context, req *ChatRequest) (*ChatRespon
 	var errors []error
 
 	for i, provider := range c.providers {
-		logger.Info("Trying AI provider",
+		logger.Debug("Trying AI provider",
 			zap.String("provider", provider.Name()),
 			zap.Int("attempt", i+1),
 			zap.Int("total_providers", len(c.providers)),

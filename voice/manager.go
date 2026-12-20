@@ -193,7 +193,7 @@ func (m *Manager) join(joinCtx context.Context, guildSnowflake, channelSnowflake
 		}
 	}
 
-	logger.Info("Voice gateway ready",
+	logger.Debug("Voice gateway ready",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
 
@@ -271,7 +271,7 @@ func (m *Manager) leaveVoiceLocked(ctx context.Context, guildID string) error {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer closeCancel()
 
-		logger.Info("Closing voice connection", zap.String("guild_id", guildID))
+		logger.Debug("Closing voice connection", zap.String("guild_id", guildID))
 		conn.Close(closeCtx)
 	}
 
@@ -412,7 +412,7 @@ func (m *Manager) GetVoiceConnection(guildID string) (voice.Conn, error) {
 const udpReadWait = 500 * time.Millisecond
 
 func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *VoiceSession) {
-	logger.Info("Starting audio listener for guild", zap.String("guild_id", guildID))
+	logger.Debug("Starting audio listener for guild", zap.String("guild_id", guildID))
 
 	// Create Opus decoder for this session
 	opusDecoder := NewOpusDecodeSession()
@@ -426,7 +426,7 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *Voice
 		m.opusMu.Lock()
 		delete(m.opusDecoders, guildID)
 		m.opusMu.Unlock()
-		logger.Info("Audio listener stopped", zap.String("guild_id", guildID))
+		logger.Debug("Audio listener stopped", zap.String("guild_id", guildID))
 	}()
 
 	packetCount := 0
@@ -448,7 +448,7 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *Voice
 				// disgo closes the socket when the bot leaves, and also when it reconnects
 				// (the bot was moved, the voice server changed), then dials a new one.
 				if !m.stillListening(guildID, session, conn) {
-					logger.Info("UDP connection closed (leave)", zap.String("guild_id", guildID))
+					logger.Debug("UDP connection closed (leave)", zap.String("guild_id", guildID))
 					return
 				}
 				time.Sleep(200 * time.Millisecond)
@@ -497,7 +497,7 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *Voice
 					maxSample = sample
 				}
 			}
-			logger.Info("Received audio packet",
+			logger.Debug("Received audio packet",
 				zap.String("guild_id", guildID),
 				zap.Int("packet_count", packetCount),
 				zap.Int("pcm_len", len(pcmData)),
@@ -522,7 +522,7 @@ func (m *Manager) listenForAudio(conn voice.Conn, guildID string, session *Voice
 // It automatically handles WAV format by parsing the header and converting to Discord's expected format.
 // Audio is encoded to Opus before sending to Discord.
 func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, sampleRate int) error {
-	logger.Info("PlayAudio: ENTERING",
+	logger.Debug("PlayAudio: ENTERING",
 		zap.String("guild_id", guildID),
 		zap.Int("audio_bytes", len(audio)),
 		zap.Int("sample_rate", sampleRate))
@@ -540,9 +540,9 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 		logger.Error("PlayAudio: no session found", zap.String("guild_id", guildID))
 		return ErrNotConnected
 	}
-	logger.Info("PlayAudio: session found", zap.String("guild_id", guildID), zap.String("channel_id", channelID))
+	logger.Debug("PlayAudio: session found", zap.String("guild_id", guildID), zap.String("channel_id", channelID))
 
-	logger.Info("PlayAudio: getting voice connection", zap.String("guild_id", guildID))
+	logger.Debug("PlayAudio: getting voice connection", zap.String("guild_id", guildID))
 	conn, err := m.GetVoiceConnection(guildID)
 	if err != nil {
 		logger.Error("PlayAudio: failed to get connection", zap.Error(err))
@@ -553,7 +553,7 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 	m.SetState(guildID, StateSpeaking)
 
 	// Signal speaking using disgo API
-	logger.Info("PlayAudio: setting speaking flag", zap.String("guild_id", guildID))
+	logger.Debug("PlayAudio: setting speaking flag", zap.String("guild_id", guildID))
 	if err := conn.SetSpeaking(ctx, voice.SpeakingFlagMicrophone); err != nil {
 		logger.Error("Failed to signal speaking", zap.Error(err))
 		return err
@@ -561,19 +561,19 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 	defer conn.SetSpeaking(context.Background(), 0) // Stop speaking
 
 	// Process audio: handle WAV format and convert to Discord format
-	logger.Info("PlayAudio: processing audio for Discord", zap.String("guild_id", guildID))
+	logger.Debug("PlayAudio: processing audio for Discord", zap.String("guild_id", guildID))
 	processedAudio, err := m.processAudioForDiscord(audio, sampleRate)
 	if err != nil {
 		logger.Error("Failed to process audio", zap.Error(err))
 		return err
 	}
 
-	logger.Info("Processing audio for Discord",
+	logger.Debug("Processing audio for Discord",
 		zap.String("guild_id", guildID),
 		zap.Int("pcm_bytes", len(processedAudio)))
 
 	// Get or create Opus encoder
-	logger.Info("PlayAudio: getting Opus encoder", zap.String("guild_id", guildID))
+	logger.Debug("PlayAudio: getting Opus encoder", zap.String("guild_id", guildID))
 	m.encoderMu.Lock()
 	if m.opusEncoder == nil {
 		m.opusEncoder, err = NewOpusEncoder(m.audioFrameSize)
@@ -586,13 +586,13 @@ func (m *Manager) PlayAudio(ctx context.Context, guildID string, audio []byte, s
 	m.encoderMu.Unlock()
 
 	// Encode PCM to Opus frames
-	logger.Info("PlayAudio: encoding to Opus", zap.String("guild_id", guildID))
+	logger.Debug("PlayAudio: encoding to Opus", zap.String("guild_id", guildID))
 	opusFrames, err := encoder.Encode(processedAudio)
 	if err != nil {
 		return fmt.Errorf("failed to encode Opus: %w", err)
 	}
 
-	logger.Info("Encoded Opus frames",
+	logger.Debug("Encoded Opus frames",
 		zap.String("guild_id", guildID),
 		zap.Int("frame_count", len(opusFrames)))
 
@@ -628,7 +628,7 @@ func (m *Manager) processAudioForDiscord(audio []byte, sampleRate int) ([]byte, 
 			return nil, fmt.Errorf("failed to parse WAV: %w", err)
 		}
 
-		logger.Info("Parsed WAV audio",
+		logger.Debug("Parsed WAV audio",
 			zap.Int("original_bytes", len(audio)),
 			zap.Int("sample_rate", info.SampleRate),
 			zap.Int("channels", info.Channels),
@@ -646,7 +646,7 @@ func (m *Manager) processAudioForDiscord(audio []byte, sampleRate int) ([]byte, 
 		return nil, fmt.Errorf("failed to convert audio format: %w", err)
 	}
 
-	logger.Info("Converted audio for Discord",
+	logger.Debug("Converted audio for Discord",
 		zap.Int("input_bytes", len(inputAudio)),
 		zap.Int("input_sample_rate", sampleRate),
 		zap.Int("input_channels", inputChannels),
@@ -662,7 +662,7 @@ func (m *Manager) processAudioForDiscord(audio []byte, sampleRate int) ([]byte, 
 // playback immediately instead of waiting for complete generation.
 // The audio stream should be raw PCM data at the specified sample rate.
 func (m *Manager) PlayAudioStream(ctx context.Context, guildID string, audioStream <-chan StreamChunk) error {
-	logger.Info("PlayAudioStream: starting",
+	logger.Debug("PlayAudioStream: starting",
 		zap.String("guild_id", guildID))
 
 	// Check context before starting

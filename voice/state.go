@@ -40,7 +40,7 @@ func (m *VoiceStateManager) MarkSpeechEnd() {
 	wasInIdle := m.inIdle
 	m.inIdle = true
 
-	logger.Info("Entered idle state",
+	logger.Debug("Entered idle state",
 		zap.Duration("timeout", m.idleTimeout),
 		zap.Bool("previously_in_idle", wasInIdle))
 }
@@ -96,5 +96,5 @@ func (m *VoiceStateManager) Reset() {
 	m.lastSpeechEnd = time.Time{}
 	m.inIdle = false
 
-	logger.Info("Voice state manager reset")
+	logger.Debug("Voice state manager reset")
 }

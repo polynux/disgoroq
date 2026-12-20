@@ -158,7 +158,7 @@ func (c *EngineTTSClient) StreamStreaming(ctx context.Context, req *TTSRequest) 
 	if err != nil {
 		return nil, err
 	}
-	logger.Info("TTS streaming started", zap.String("text", truncateText(req.Text, 50)))
+	logger.Debug("TTS streaming started", zap.String("text", truncateText(req.Text, 50)))
 
 	ch := make(chan StreamChunk, 10)
 	go func() {

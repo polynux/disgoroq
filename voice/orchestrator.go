@@ -269,7 +269,7 @@ func (o *Orchestrator) startConversation(guildID, channelID, textChannelID strin
 		zap.Float64("vad_threshold", o.vadThreshold()),
 		zap.Int("silence_threshold_ms", o.config.Audio.VADSilenceMs),
 		zap.Int("speech_min_ms", o.config.Audio.VADSpeechMinMs))
-	logger.Info("Voice orchestrator joined channel",
+	logger.Debug("Voice orchestrator joined channel",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
 	return nil
@@ -635,7 +635,7 @@ func (o *Orchestrator) Speak(ctx context.Context, guildID, text string) error {
 // speak says text; sendText posts it to the session's text channel too (AlwaysSendText), and as
 // the fallback when speech fails (FallbackToText).
 func (o *Orchestrator) speak(ctx context.Context, guildID, text string, sendText bool) error {
-	logger.Info("Speak() called",
+	logger.Debug("Speak() called",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)),
 		zap.Bool("static_mode", o.config.TTS.StaticMode))
@@ -676,7 +676,7 @@ func (o *Orchestrator) speak(ctx context.Context, guildID, text string, sendText
 // speakStreaming generates audio with real-time streaming for lower latency.
 // Playback starts with the first chunk instead of waiting for the whole reply.
 func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsText string, sendText bool) error {
-	logger.Info("Using streaming TTS mode",
+	logger.Debug("Using streaming TTS mode",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
@@ -697,7 +697,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 		return o.speakStatic(ctx, guildID, text, ttsText, sendText)
 	}
 
-	logger.Info("TTS streaming started, playing audio",
+	logger.Debug("TTS streaming started, playing audio",
 		zap.String("guild_id", guildID))
 
 	// Play streaming audio
@@ -718,7 +718,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 
 // speakStatic generates complete audio before playing (legacy mode).
 func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText string, sendText bool) error {
-	logger.Info("Using static TTS mode",
+	logger.Debug("Using static TTS mode",
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
@@ -742,7 +742,7 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 		return fmt.Errorf("TTS generation failed: %w", err)
 	}
 
-	logger.Info("TTS audio generated",
+	logger.Debug("TTS audio generated",
 		zap.String("guild_id", guildID),
 		zap.Int("audio_bytes", len(audio)),
 		zap.Int("sample_rate", o.config.TTS.SampleRate))
@@ -817,14 +817,14 @@ func (o *Orchestrator) handleAudio(guildID string, ssrc uint32, userID string, a
 
 	switch {
 	case bufferMs >= maxDurationMs && hasSpeech:
-		logger.Info("Max duration reached, processing audio",
+		logger.Debug("Max duration reached, processing audio",
 			zap.String("guild_id", guildID),
 			zap.Uint32("ssrc", ssrc),
 			zap.Int("buffer_ms", bufferMs),
 			zap.Int("speech_ms", speechMs))
 		go o.processBufferedAudio(guildID, conv, ssrc)
 	case silenceMs >= silenceThresholdMs && hasSpeech && speechMs >= speechMinMs:
-		logger.Info("Silence detected after speech, processing audio",
+		logger.Debug("Silence detected after speech, processing audio",
 			zap.String("guild_id", guildID),
 			zap.Uint32("ssrc", ssrc),
 			zap.Int("buffer_ms", bufferMs),
@@ -873,7 +873,7 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 		return
 	}
 
-	logger.Info("Processing audio for STT",
+	logger.Debug("Processing audio for STT",
 		zap.String("guild_id", guildID),
 		zap.Int("audio_bytes", len(audio)))
 
@@ -916,7 +916,7 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 
 	// Skip empty transcriptions
 	if text == "" || len(text) < 2 {
-		logger.Info("Empty transcription, skipping",
+		logger.Debug("Empty transcription, skipping",
 			zap.String("guild_id", guildID))
 		return
 	}
@@ -937,7 +937,7 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 // handleJoin is called when the bot joins a voice channel. It has the engine get the voice
 // ready (start its OmniVoice server), so that the first reply comes without a model load.
 func (o *Orchestrator) handleJoin(guildID, channelID string) {
-	logger.Info("Voice orchestrator handling join",
+	logger.Debug("Voice orchestrator handling join",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
 
@@ -986,7 +986,7 @@ func (o *Orchestrator) handleLeave(guildID string) {
 	}
 	o.sessionsMu.Unlock()
 
-	logger.Info("Voice orchestrator handling leave",
+	logger.Debug("Voice orchestrator handling leave",
 		zap.String("guild_id", guildID))
 
 	// Out of the last voice channel: the engine frees what the voices hold on the GPU. Decided
@@ -1118,7 +1118,7 @@ func (o *Orchestrator) endTurns(guildID string, conv *VoiceConversation) {
 	}
 	conv.mu.Unlock()
 	if nextSilence > 0 {
-		logger.Info("Silence detected (time-based), processing audio",
+		logger.Debug("Silence detected (time-based), processing audio",
 			zap.String("guild_id", guildID),
 			zap.Uint32("ssrc", next),
 			zap.Duration("silence_duration", nextSilence))
