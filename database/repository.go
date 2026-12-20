@@ -658,6 +658,27 @@ func (r *Repository) SetVoiceAutoJoinChannel(ctx context.Context, guildID, chann
 	})
 }
 
+// GetVoiceTTSVoice returns the voice engine voice chosen for a guild, if one was.
+func (r *Repository) GetVoiceTTSVoice(ctx context.Context, guildID string) (string, bool) {
+	voice, err := r.queries.GetGuildSetting(ctx, db.GetGuildSettingParams{
+		Name:    "voice_tts_voice",
+		GuildID: guildID,
+	})
+	if err != nil || voice == "" {
+		return "", false
+	}
+	return voice, true
+}
+
+// SetVoiceTTSVoice chooses the voice engine voice a guild is spoken to in.
+func (r *Repository) SetVoiceTTSVoice(ctx context.Context, guildID, voice string) error {
+	return r.queries.SetGuildSetting(ctx, db.SetGuildSettingParams{
+		GuildID: guildID,
+		Name:    "voice_tts_voice",
+		Value:   voice,
+	})
+}
+
 // GetVoiceConfig returns all voice settings for a guild.
 func (r *Repository) GetVoiceConfig(ctx context.Context, guildID string) (enabled, autoJoin bool, autoJoinChannel string) {
 	enabled = r.GetVoiceEnabled(ctx, guildID)
@@ -668,7 +689,7 @@ func (r *Repository) GetVoiceConfig(ctx context.Context, guildID string) (enable
 
 // DeleteVoiceConfig removes all voice settings for a guild.
 func (r *Repository) DeleteVoiceConfig(ctx context.Context, guildID string) error {
-	settings := []string{"voice_enabled", "voice_auto_join", "voice_auto_join_channel"}
+	settings := []string{"voice_enabled", "voice_auto_join", "voice_auto_join_channel", "voice_tts_voice"}
 	for _, setting := range settings {
 		if err := r.queries.DeleteGuildSetting(ctx, db.DeleteGuildSettingParams{
 			GuildID: guildID,

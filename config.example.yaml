@@ -367,7 +367,8 @@ voice:
     timeout_ms: 30000
 
     # Engine voice name (a <name>.safetensors in the engine's voices dir);
-    # empty uses the engine's --default-voice
+    # empty uses the engine's --default-voice. A server can choose its own
+    # with /voice voix; this is the voice of the servers that chose none.
     default_voice: ""
 
     # Must match the engine (Pocket TTS speaks at 24000 Hz)

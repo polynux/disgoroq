@@ -426,6 +426,16 @@ func main() {
 			registry.HandleCommand(e)
 		}()
 	}))
+	client.AddEventListeners(bot.NewListenerFunc(func(e *events.AutocompleteInteractionCreate) {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					logger.Error("Recovered panic in autocomplete handler", zap.Any("panic", r))
+				}
+			}()
+			registry.HandleAutocomplete(e)
+		}()
+	}))
 
 	err = client.OpenGateway(context.Background())
 	if err != nil {

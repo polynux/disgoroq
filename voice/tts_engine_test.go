@@ -231,3 +231,26 @@ func TestEngineClientPreparesAndReleasesVoices(t *testing.T) {
 	require.NoError(t, newTestEngineClient(server.URL, "").PrepareVoice(ctx, ""))
 	assert.Empty(t, calls)
 }
+
+// The engine's voices come from its /health: the Pocket TTS ones and the OmniVoice ones, in
+// one sorted list; an engine that fails says so.
+func TestEngineClientListsTheVoices(t *testing.T) {
+	status := http.StatusOK
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, "/health", r.URL.Path)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"sample_rate":24000,"voices":["marius","alba"],"default_voice":"alba",` +
+			`"stt":true,"omni_voices":["mia","chloe","alba"],"omni_running":false}`))
+	}))
+	t.Cleanup(server.Close)
+	client := newTestEngineClient(server.URL, "mia")
+
+	voices, err := client.Voices(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alba", "chloe", "marius", "mia"}, voices)
+
+	status = http.StatusInternalServerError
+	_, err = client.Voices(context.Background())
+	assert.Error(t, err)
+}

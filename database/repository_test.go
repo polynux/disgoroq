@@ -973,3 +973,24 @@ func TestRepository_IgnoredChannelsUnreadableListIsNotOverwritten(t *testing.T) 
 	assert.Error(t, err)
 	assert.False(t, ignored)
 }
+
+// The voice chosen for a server: none at first, the one set after, for that server only; a
+// reset of the voice settings forgets it.
+func TestRepository_VoiceTTSVoice(t *testing.T) {
+	repo := setupTestDB(t)
+	ctx := context.Background()
+
+	_, ok := repo.GetVoiceTTSVoice(ctx, "g1")
+	assert.False(t, ok)
+
+	require.NoError(t, repo.SetVoiceTTSVoice(ctx, "g1", "chloe"))
+	voice, ok := repo.GetVoiceTTSVoice(ctx, "g1")
+	assert.True(t, ok)
+	assert.Equal(t, "chloe", voice)
+	_, ok = repo.GetVoiceTTSVoice(ctx, "g2")
+	assert.False(t, ok)
+
+	require.NoError(t, repo.DeleteVoiceConfig(ctx, "g1"))
+	_, ok = repo.GetVoiceTTSVoice(ctx, "g1")
+	assert.False(t, ok)
+}

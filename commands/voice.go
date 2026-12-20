@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -80,6 +82,17 @@ func RegisterVoiceCommands(registry *Registry, voiceCmds *VoiceCommands) {
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "disable",
 					Description: "Disable voice chat for this server",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "voix",
+					Description: "Voir ou choisir la voix du bot sur ce serveur",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:         "nom",
+							Description:  "La voix à utiliser (vide : voir la voix actuelle et la liste)",
+							Autocomplete: true,
+						},
+					},
 				},
 				discord.ApplicationCommandOptionSubCommandGroup{
 					Name:        "autojoin",
@@ -163,6 +176,7 @@ func RegisterVoiceCommands(registry *Registry, voiceCmds *VoiceCommands) {
 		},
 		voiceCmds.voiceHandler(),
 	)
+	registry.AddAutocomplete("voice", voiceCmds.voiceAutocomplete)
 }
 
 // voiceHandler returns the main voice command handler.
@@ -213,6 +227,8 @@ func (vc *VoiceCommands) voiceHandler() func(e *events.ApplicationCommandInterac
 			vc.handleEnable(e)
 		case "disable":
 			vc.handleDisable(e)
+		case "voix":
+			vc.handleVoix(e)
 		default:
 			vc.respondError(e, "Unknown subcommand: "+subcommand)
 		}
@@ -377,6 +393,7 @@ func (vc *VoiceCommands) handleStatus(e *events.ApplicationCommandInteractionCre
 	status := "**Voice Chat Status**\n\n"
 	status += fmt.Sprintf("• Voice Enabled: %s\n", boolEmoji(enabled))
 	status += fmt.Sprintf("• Connected: %s\n", boolEmoji(connected))
+	status += fmt.Sprintf("• Voix : %s\n", voiceLabel(vc.orchestrator.GuildVoice(ctx, guildIDStr), vc.orchestrator.DefaultVoice()))
 
 	if connected {
 		status += fmt.Sprintf("• State: %s\n", state.String())
@@ -513,6 +530,132 @@ func (vc *VoiceCommands) handleDisable(e *events.ApplicationCommandInteractionCr
 	}
 
 	vc.respond(e, "✅ Voice chat disabled for this server.")
+}
+
+// voiceListTimeout bounds the wait for the engine's voices: Discord wants an answer within 3 s.
+const voiceListTimeout = 2 * time.Second
+
+// handleVoix handles /voice voix: without a name, the server's voice and the ones to choose
+// from; with one, that voice for the server.
+func (vc *VoiceCommands) handleVoix(e *events.ApplicationCommandInteractionCreate) {
+	guildID := e.GuildID()
+	if guildID == nil {
+		vc.respondError(e, "Cette commande ne marche que sur un serveur.")
+		return
+	}
+	guildIDStr := guildID.String()
+	ctx, cancel := context.WithTimeout(context.Background(), voiceListTimeout)
+	defer cancel()
+
+	defaultVoice := vc.orchestrator.DefaultVoice()
+	voices, err := vc.orchestrator.EngineVoices(ctx)
+	if err != nil {
+		logger.Warn("Voice engine did not list its voices", zap.Error(err))
+		vc.respondError(e, "Le moteur vocal ne répond pas : je ne peux pas lister ses voix.")
+		return
+	}
+
+	name, given := e.SlashCommandInteractionData().OptString("nom")
+	if !given {
+		vc.respond(e, fmt.Sprintf("🔊 Voix du serveur : **%s**\nVoix disponibles : %s",
+			voiceLabel(vc.orchestrator.GuildVoice(ctx, guildIDStr), defaultVoice),
+			voiceList(voices, defaultVoice)))
+		return
+	}
+	store, ok := voiceChoice(name, defaultVoice, voices)
+	if !ok {
+		vc.respondError(e, fmt.Sprintf("Je ne connais pas la voix « %s ». Voix disponibles : %s",
+			strings.TrimSpace(name), voiceList(voices, defaultVoice)))
+		return
+	}
+	if store == "" {
+		err = vc.repo.DeleteGuildSetting(ctx, guildIDStr, "voice_tts_voice")
+	} else {
+		err = vc.repo.SetVoiceTTSVoice(ctx, guildIDStr, store)
+	}
+	if err != nil {
+		logger.Error("Failed to save the server's voice", zap.String("guild_id", guildIDStr), zap.Error(err))
+		vc.respondError(e, "Je n'ai pas pu enregistrer la voix.")
+		return
+	}
+	// In a call, the new voice gets ready now rather than on the next reply.
+	go vc.orchestrator.VoiceChanged(guildIDStr)
+	vc.respond(e, fmt.Sprintf("✅ Voix du serveur : **%s**", voiceLabel(vc.orchestrator.GuildVoice(ctx, guildIDStr), defaultVoice)))
+}
+
+// voiceAutocomplete suggests the engine's voices for /voice voix.
+func (vc *VoiceCommands) voiceAutocomplete(e *events.AutocompleteInteractionCreate) {
+	var choices []discord.AutocompleteChoice
+	if vc.orchestrator != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), voiceListTimeout)
+		defer cancel()
+		voices, err := vc.orchestrator.EngineVoices(ctx)
+		if err != nil {
+			logger.Warn("Voice engine did not list its voices", zap.Error(err))
+		}
+		choices = voiceSuggestions(voices, e.Data.String("nom"), vc.orchestrator.DefaultVoice())
+	}
+	if err := e.AutocompleteResult(choices); err != nil {
+		logger.Error("Failed to answer voice autocomplete", zap.Error(err))
+	}
+}
+
+// maxAutocompleteChoices is the most suggestions Discord shows.
+const maxAutocompleteChoices = 25
+
+// voiceChoice checks a voice name against the engine's voices. It returns the name to store,
+// or "" for the default voice, which needs no setting; false for a voice the engine lacks.
+func voiceChoice(name, defaultVoice string, voices []string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" || !slices.Contains(voices, name) {
+		return "", false
+	}
+	if name == defaultVoice {
+		return "", true
+	}
+	return name, true
+}
+
+// voiceSuggestions lists the voices whose name holds typed, in any case, the default marked.
+func voiceSuggestions(voices []string, typed, defaultVoice string) []discord.AutocompleteChoice {
+	typed = strings.ToLower(strings.TrimSpace(typed))
+	choices := []discord.AutocompleteChoice{}
+	for _, voice := range voices {
+		if len(choices) == maxAutocompleteChoices {
+			break
+		}
+		if strings.Contains(strings.ToLower(voice), typed) {
+			choices = append(choices, discord.AutocompleteChoiceString{
+				Name:  voiceLabel(voice, defaultVoice),
+				Value: voice,
+			})
+		}
+	}
+	return choices
+}
+
+// voiceLabel names a voice for people, the default one marked; no voice at all is the engine's.
+func voiceLabel(voice, defaultVoice string) string {
+	switch {
+	case voice == "":
+		return "celle du moteur vocal"
+	case voice == defaultVoice:
+		return voice + " (par défaut)"
+	default:
+		return voice
+	}
+}
+
+// voiceList names the voices to choose from, in one line.
+func voiceList(voices []string, defaultVoice string) string {
+	if len(voices) == 0 {
+		return "aucune"
+	}
+	labels := make([]string, len(voices))
+	for i, voice := range voices {
+		labels[i] = voiceLabel(voice, defaultVoice)
+	}
+	return strings.Join(labels, ", ")
 }
 
 // Helper functions

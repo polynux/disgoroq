@@ -93,6 +93,7 @@ type echoTTS struct {
 	mu        sync.Mutex
 	calls     int
 	failedAt  time.Time
+	voices    []string
 }
 
 func (e *echoTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error) {
@@ -103,6 +104,7 @@ func (e *echoTTS) Generate(ctx context.Context, req *TTSRequest) ([]byte, error)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
+	e.voices = append(e.voices, req.VoiceID)
 	if e.failFirst && e.calls == 1 {
 		e.failedAt = time.Now()
 		return nil, errors.New("voice engine down")
@@ -215,6 +217,20 @@ func TestAReplyWaitsForAQuietChannel(t *testing.T) {
 	p := nextPlayed(t, plays)
 	assert.Equal(t, "réponse 1", p.text)
 	assert.GreaterOrEqual(t, p.at.Sub(hm), 290*time.Millisecond, "played before the channel was quiet")
+}
+
+// The reply to what people said comes in the voice chosen for the server.
+func TestAReplyComesInTheServersVoice(t *testing.T) {
+	tts := &echoTTS{}
+	o, plays := orchestratorReplying(t, &scriptedSTT{texts: []string{"salut"}}, tts, 0, 0)
+	o.config.TTS.DefaultVoice = "mia"
+	o.repo = testVoiceRepo{voiceEnabled: true, voices: map[string]string{"g1": "chloe"}}
+
+	say(o, 1, "alice", 10)
+	assert.Equal(t, "réponse 1", nextPlayed(t, plays).text)
+	tts.mu.Lock()
+	defer tts.mu.Unlock()
+	assert.Equal(t, []string{"chloe"}, tts.voices)
 }
 
 // Someone speaking while the reply is prepared drops it: the next reply answers both.

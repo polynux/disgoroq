@@ -16,6 +16,13 @@ import (
 
 type testVoiceRepo struct {
 	voiceEnabled bool
+	// voices holds the voice chosen for each server.
+	voices map[string]string
+}
+
+func (r testVoiceRepo) GetVoiceTTSVoice(ctx context.Context, guildID string) (string, bool) {
+	voice, ok := r.voices[guildID]
+	return voice, ok
 }
 
 func (r testVoiceRepo) GetVoiceEnabled(ctx context.Context, guildID string) bool {
@@ -40,11 +47,13 @@ func TestOrchestratorLimitTTSText(t *testing.T) {
 type recordingTTS struct {
 	texts        []string
 	temperatures []float64
+	voices       []string
 	streams      bool
 }
 
 func (r *recordingTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-chan StreamChunk, error) {
 	r.texts = append(r.texts, req.Text)
+	r.voices = append(r.voices, req.VoiceID)
 	if req.Temperature != nil {
 		r.temperatures = append(r.temperatures, *req.Temperature)
 	}
@@ -57,6 +66,7 @@ func (r *recordingTTS) StreamStreaming(ctx context.Context, req *TTSRequest) (<-
 	return nil, errors.New("no engine in this test")
 }
 func (r *recordingTTS) Generate(ctx context.Context, req *TTSRequest) ([]byte, error) {
+	r.voices = append(r.voices, req.VoiceID)
 	return nil, errors.New("no engine in this test")
 }
 func (r *recordingTTS) Close() error { return nil }
@@ -178,6 +188,58 @@ func TestJoinPreparesTheVoiceAndTheLastLeaveReleasesIt(t *testing.T) {
 	delete(o.manager.sessions, "g2")
 	o.handleLeave("g2")
 	assert.Equal(t, 1, tts.released)
+}
+
+// inVoiceToo puts the bot in a voice channel of a second server, g2.
+func inVoiceToo(o *Orchestrator) {
+	o.manager.sessions["g2"] = &VoiceSession{GuildID: "g2", ChannelID: "333", TextChannelID: "444"}
+	o.sessions["g2"] = o.newConversation("g2", "444")
+	o.sessions["g2"].StateManager = NewVoiceStateManager(0)
+}
+
+// Each server speaks in the voice chosen for it; a server without one, in the configured voice.
+func TestEachServerSpeaksInItsOwnVoice(t *testing.T) {
+	for _, static := range []bool{false, true} {
+		// A stream that starts, so that a failed stream does not fall back to Generate.
+		tts := &recordingTTS{streams: !static}
+		o := orchestratorInVoice(tts, &recordingRest{})
+		o.config.TTS.DefaultVoice, o.config.TTS.StaticMode = "mia", static
+		o.repo = testVoiceRepo{voiceEnabled: true, voices: map[string]string{"g1": "chloe"}}
+		inVoiceToo(o)
+
+		o.SpeakReply(context.Background(), "g1", "111", "salut")
+		o.SpeakReply(context.Background(), "g2", "444", "coucou")
+		assert.Equal(t, []string{"chloe", "mia"}, tts.voices, "static=%v", static)
+	}
+}
+
+// Joining gets the server's own voice ready.
+func TestJoinPreparesTheServersVoice(t *testing.T) {
+	tts := &preparingTTS{}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	o.config.TTS.DefaultVoice = "mia"
+	o.repo = testVoiceRepo{voices: map[string]string{"g1": "chloe"}}
+	inVoiceToo(o)
+
+	o.handleJoin("g1", "222")
+	o.handleJoin("g2", "333")
+	assert.Equal(t, []string{"chloe", "mia"}, tts.prepared)
+}
+
+// A voice chosen during a call is got ready at once, so that the next reply does not wait for
+// it; a server the bot is not in a call on prepares nothing.
+func TestAVoiceChosenDuringACallIsPrepared(t *testing.T) {
+	tts := &preparingTTS{}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	o.config.TTS.DefaultVoice = "mia"
+	voices := map[string]string{}
+	o.repo = testVoiceRepo{voices: voices}
+
+	voices["g1"], voices["g3"] = "chloe", "chloe"
+	o.VoiceChanged("g1")
+	o.VoiceChanged("g3")
+	assert.Equal(t, []string{"chloe"}, tts.prepared)
+	assert.Equal(t, 0, tts.released)
 }
 
 // A leave whose release came before the join's prepare: the prepare, finding no voice channel

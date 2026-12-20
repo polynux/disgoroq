@@ -16,11 +16,13 @@ import (
 )
 
 type Registry struct {
-	client    *bot.Client
-	commands  []discord.ApplicationCommandCreate
-	handlers  map[string]func(e *events.ApplicationCommandInteractionCreate)
-	local     bool
-	devGuilds []snowflake.ID
+	client   *bot.Client
+	commands []discord.ApplicationCommandCreate
+	handlers map[string]func(e *events.ApplicationCommandInteractionCreate)
+	// autocompletes answer the options a command marked Autocomplete, by command name.
+	autocompletes map[string]func(e *events.AutocompleteInteractionCreate)
+	local         bool
+	devGuilds     []snowflake.ID
 	// required holds the permission a command asked for; the registry checks it itself.
 	required map[string]discord.Permissions
 	// admins may use every command on every server (discord.admin_user_ids).
@@ -32,13 +34,14 @@ const deniedMessage = "Tu n'as pas la permission d'utiliser cette commande."
 
 func NewRegistry(client *bot.Client, local bool, devGuildIDs, adminUserIDs []string) (*Registry, error) {
 	registry := &Registry{
-		client:    client,
-		commands:  make([]discord.ApplicationCommandCreate, 0),
-		handlers:  make(map[string]func(e *events.ApplicationCommandInteractionCreate)),
-		local:     local,
-		devGuilds: make([]snowflake.ID, 0, len(devGuildIDs)),
-		required:  make(map[string]discord.Permissions),
-		admins:    make(map[snowflake.ID]struct{}, len(adminUserIDs)),
+		client:        client,
+		commands:      make([]discord.ApplicationCommandCreate, 0),
+		handlers:      make(map[string]func(e *events.ApplicationCommandInteractionCreate)),
+		autocompletes: make(map[string]func(e *events.AutocompleteInteractionCreate)),
+		local:         local,
+		devGuilds:     make([]snowflake.ID, 0, len(devGuildIDs)),
+		required:      make(map[string]discord.Permissions),
+		admins:        make(map[snowflake.ID]struct{}, len(adminUserIDs)),
 	}
 
 	for _, userID := range adminUserIDs {
@@ -85,6 +88,23 @@ func (r *Registry) AddCommand(cmd discord.ApplicationCommandCreate, handler func
 	}
 	r.commands = append(r.commands, cmd)
 	r.handlers[name] = handler
+}
+
+// AddAutocomplete registers the handler that suggests values for command's Autocomplete options.
+func (r *Registry) AddAutocomplete(command string, handler func(e *events.AutocompleteInteractionCreate)) {
+	r.autocompletes[command] = handler
+}
+
+// HandleAutocomplete passes an autocomplete interaction to its command's handler. Suggestions
+// carry no permission check: the command itself is checked when it runs.
+func (r *Registry) HandleAutocomplete(e *events.AutocompleteInteractionCreate) {
+	handler, ok := r.autocompletes[e.Data.CommandName]
+	if !ok {
+		logger.Warn("Autocomplete for a command without suggestions",
+			zap.String("command", e.Data.CommandName))
+		return
+	}
+	handler(e)
 }
 
 // allowed reports whether a user may run a command: an admin always, anyone else with the

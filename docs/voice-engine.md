@@ -314,7 +314,8 @@ VOICE_ENGINE_OMNIVOICE_MODEL=/omnivoice/omnivoice-base-Q8_0.gguf
 VOICE_ENGINE_OMNIVOICE_CODEC=/omnivoice/omnivoice-tokenizer-F32.gguf
 ```
 
-then set `voice.tts.default_voice` to the voice's name. Building the image:
+then set `voice.tts.default_voice` to the voice's name, or choose it for one server with
+`/voice voix`. Building the image:
 `docker build --target cuda --build-context omnivoice=../omnivoice.cpp -t git.grossebeut.eu/polynux/disgoroq-voice-engine:cuda voice-engine`
 (the tag Compose runs), with the
 fork (`github.com/polynux/omnivoice.cpp`, private, branch `msi-perf`) cloned beside this

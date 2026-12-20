@@ -62,6 +62,7 @@ type Repository interface {
 	GetTemperature(ctx context.Context, guildID string) float32
 	GetPrompt(ctx context.Context, guildID string) (string, bool)
 	GetVoicePrompt(ctx context.Context, guildID string) (string, bool)
+	GetVoiceTTSVoice(ctx context.Context, guildID string) (string, bool)
 }
 
 // VoiceConversation represents an active voice conversation in a guild.
@@ -445,7 +446,7 @@ func (o *Orchestrator) sayWhenQuiet(ctx context.Context, guildID string, conv *V
 		return nil
 	}
 	ttsCtx, ttsCancel := context.WithTimeout(ctx, 60*time.Second)
-	audio, err := o.ttsClient.Generate(ttsCtx, o.ttsRequest(ttsText))
+	audio, err := o.ttsClient.Generate(ttsCtx, o.ttsRequest(ctx, guildID, ttsText))
 	ttsCancel()
 	if err != nil {
 		logger.Error("TTS generation failed",
@@ -680,7 +681,7 @@ func (o *Orchestrator) speakStreaming(ctx context.Context, guildID, text, ttsTex
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
-	req := o.ttsRequest(ttsText)
+	req := o.ttsRequest(ctx, guildID, ttsText)
 
 	// Use a fresh context with timeout for TTS
 	ttsCtx, ttsCancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -722,7 +723,7 @@ func (o *Orchestrator) speakStatic(ctx context.Context, guildID, text, ttsText s
 		zap.String("guild_id", guildID),
 		zap.Int("text_len", len(text)))
 
-	req := o.ttsRequest(ttsText)
+	req := o.ttsRequest(ctx, guildID, ttsText)
 
 	// Use a fresh context with timeout for TTS
 	ttsCtx, ttsCancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -940,7 +941,11 @@ func (o *Orchestrator) handleJoin(guildID, channelID string) {
 	logger.Debug("Voice orchestrator handling join",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
+	o.prepareVoice(guildID)
+}
 
+// prepareVoice has the engine get the guild's voice ready.
+func (o *Orchestrator) prepareVoice(guildID string) {
 	preparer, ok := o.ttsClient.(VoicePreparer)
 	if !ok {
 		return
@@ -950,12 +955,14 @@ func (o *Orchestrator) handleJoin(guildID, channelID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	start := time.Now()
-	if err := preparer.PrepareVoice(ctx, o.config.TTS.DefaultVoice); err != nil {
+	voice := o.GuildVoice(ctx, guildID)
+	if err := preparer.PrepareVoice(ctx, voice); err != nil {
 		logger.Warn("Voice engine could not prepare the voice; the first reply will",
-			zap.String("voice", o.config.TTS.DefaultVoice), zap.Error(err))
+			zap.String("guild_id", guildID), zap.String("voice", voice), zap.Error(err))
 	} else {
 		logger.Info("Voice ready",
-			zap.String("voice", o.config.TTS.DefaultVoice), zap.Duration("took", time.Since(start)))
+			zap.String("guild_id", guildID), zap.String("voice", voice),
+			zap.Duration("took", time.Since(start)))
 	}
 	// Left again while the voice was getting ready: its release may have come first.
 	if !o.manager.HasSessions() {
@@ -1157,14 +1164,47 @@ func (o *Orchestrator) sendTTSFallback(guildID, text string) bool {
 	return true
 }
 
-// ttsRequest asks for ttsText in the configured voice, at the temperature of the current
-// config, which the web admin changes live.
-func (o *Orchestrator) ttsRequest(ttsText string) *TTSRequest {
+// ttsRequest asks for ttsText in the guild's voice, at the temperature of the current config,
+// which the web admin changes live.
+func (o *Orchestrator) ttsRequest(ctx context.Context, guildID, ttsText string) *TTSRequest {
 	temperature := o.configRuntime.Current().Voice.TTS.Temperature
 	return &TTSRequest{
 		Text:        ttsText,
-		VoiceID:     o.config.TTS.DefaultVoice,
+		VoiceID:     o.GuildVoice(ctx, guildID),
 		Temperature: &temperature,
+	}
+}
+
+// GuildVoice is the voice a guild is spoken to in: the one chosen for it (/voice voix), else
+// voice.tts.default_voice; empty lets the engine choose its own.
+func (o *Orchestrator) GuildVoice(ctx context.Context, guildID string) string {
+	if o.repo != nil {
+		if voice, ok := o.repo.GetVoiceTTSVoice(ctx, guildID); ok {
+			return voice
+		}
+	}
+	return o.config.TTS.DefaultVoice
+}
+
+// DefaultVoice is voice.tts.default_voice: the voice of a guild that chose none.
+func (o *Orchestrator) DefaultVoice() string {
+	return o.config.TTS.DefaultVoice
+}
+
+// EngineVoices names the voices the engine speaks in, for a guild to choose from.
+func (o *Orchestrator) EngineVoices(ctx context.Context) ([]string, error) {
+	lister, ok := o.ttsClient.(VoiceLister)
+	if !ok {
+		return nil, errors.New("this TTS client cannot list its voices")
+	}
+	return lister.Voices(ctx)
+}
+
+// VoiceChanged gets a guild's newly chosen voice ready when the bot is in a call there, so
+// that the next reply does not wait for it. It returns once the voice is ready.
+func (o *Orchestrator) VoiceChanged(guildID string) {
+	if o.manager.IsConnected(guildID) {
+		o.prepareVoice(guildID)
 	}
 }
 

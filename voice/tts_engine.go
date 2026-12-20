@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +85,35 @@ func (c *EngineTTSClient) PrepareVoice(ctx context.Context, voice string) error 
 // its GPU memory; the next prepare or reply starts it again.
 func (c *EngineTTSClient) ReleaseVoices(ctx context.Context) error {
 	return c.control(ctx, "/v1/voice/release", struct{}{})
+}
+
+// engineHealth is the part of the engine's /health that names its voices.
+type engineHealth struct {
+	Voices     []string `json:"voices"`
+	OmniVoices []string `json:"omni_voices"`
+}
+
+// Voices implements VoiceLister: the engine's Pocket TTS and OmniVoice voices, sorted, each once.
+func (c *EngineTTSClient) Voices(ctx context.Context) ([]string, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/health", nil)
+	if err != nil {
+		return nil, fmt.Errorf("create health request: %w", err)
+	}
+	resp, err := c.controlClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("voice engine unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("voice engine returned %d on /health", resp.StatusCode)
+	}
+	var health engineHealth
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&health); err != nil {
+		return nil, fmt.Errorf("decode /health: %w", err)
+	}
+	voices := slices.Concat(health.Voices, health.OmniVoices)
+	slices.Sort(voices)
+	return slices.Compact(voices), nil
 }
 
 // control posts a JSON payload to one of the engine's voice routes and checks the answer.

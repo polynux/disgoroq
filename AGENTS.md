@@ -42,7 +42,7 @@ DisgoroQ is a Go Discord bot with:
 - Local/dev slash command registration uses guild commands and requires `discord.dev_guild_ids`.
 - Reengage activity is tracked from all non-bot guild messages, not only when the bot replies.
 - Voice join now respects per-guild `voice_enabled`.
-- Voice playback uses configured default voice, text fallback policy, max text length, stream buffer size, and frame timing.
+- Voice playback uses the server's voice (`voice_tts_voice` guild setting, chosen with `/voice voix` from the engine's `/health` voices; `voice.tts.default_voice` otherwise), text fallback policy, max text length, stream buffer size, and frame timing.
 - Votes on any human message or AI reply are stored in `message_votes`; the bot seeds reactions only on a random share of its AI replies.
 - The built-in web admin UI (`web/`) binds `web.listen` and serves `/guilds`, `/config`, and `/data` with no authentication; treat that port as LAN-only.
 - Data previews load through `/data/media/thumb`, which refreshes expired Discord CDN signatures with the bot token and resolves Tenor, Giphy, and Klipy GIF pages to direct images.

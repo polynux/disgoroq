@@ -100,6 +100,11 @@ type VoicePreparer interface {
 	ReleaseVoices(ctx context.Context) error
 }
 
+// VoiceLister is a TTSClient that can name the voices it speaks in.
+type VoiceLister interface {
+	Voices(ctx context.Context) ([]string, error)
+}
+
 // TTSRequest represents a text-to-speech request.
 type TTSRequest struct {
 	// Text is the text to synthesize.
