@@ -916,7 +916,7 @@ func (o *Orchestrator) processBufferedAudio(guildID string, conv *VoiceConversat
 
 	// Skip empty transcriptions
 	if text == "" || len(text) < 2 {
-		logger.Debug("Empty transcription, skipping",
+		logger.Info("Empty transcription, skipping",
 			zap.String("guild_id", guildID))
 		return
 	}
