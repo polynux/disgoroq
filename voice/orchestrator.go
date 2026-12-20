@@ -941,17 +941,17 @@ func (o *Orchestrator) handleJoin(guildID, channelID string) {
 	logger.Debug("Voice orchestrator handling join",
 		zap.String("guild_id", guildID),
 		zap.String("channel_id", channelID))
-	o.prepareVoice(guildID)
-}
-
-// prepareVoice has the engine get the guild's voice ready.
-func (o *Orchestrator) prepareVoice(guildID string) {
 	preparer, ok := o.ttsClient.(VoicePreparer)
 	if !ok {
 		return
 	}
 	o.voiceResourcesMu.Lock()
 	defer o.voiceResourcesMu.Unlock()
+	o.prepareVoiceLocked(preparer, guildID)
+}
+
+// prepareVoiceLocked has the engine get the guild's voice ready; voiceResourcesMu is held.
+func (o *Orchestrator) prepareVoiceLocked(preparer VoicePreparer, guildID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	start := time.Now()
@@ -1191,20 +1191,36 @@ func (o *Orchestrator) DefaultVoice() string {
 	return o.config.TTS.DefaultVoice
 }
 
-// EngineVoices names the voices the engine speaks in, for a guild to choose from.
-func (o *Orchestrator) EngineVoices(ctx context.Context) ([]string, error) {
+// EngineVoices names the voices the engine speaks in, for a guild to choose from, and the
+// voice of a guild that chose none: voice.tts.default_voice, else the engine's own default.
+func (o *Orchestrator) EngineVoices(ctx context.Context) (voices []string, defaultVoice string, err error) {
 	lister, ok := o.ttsClient.(VoiceLister)
 	if !ok {
-		return nil, errors.New("this TTS client cannot list its voices")
+		return nil, "", errors.New("this TTS client cannot list its voices")
 	}
-	return lister.Voices(ctx)
+	voices, engineDefault, err := lister.Voices(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if o.config.TTS.DefaultVoice != "" {
+		return voices, o.config.TTS.DefaultVoice, nil
+	}
+	return voices, engineDefault, nil
 }
 
 // VoiceChanged gets a guild's newly chosen voice ready when the bot is in a call there, so
 // that the next reply does not wait for it. It returns once the voice is ready.
 func (o *Orchestrator) VoiceChanged(guildID string) {
+	preparer, ok := o.ttsClient.(VoicePreparer)
+	if !ok {
+		return
+	}
+	o.voiceResourcesMu.Lock()
+	defer o.voiceResourcesMu.Unlock()
+	// Checked under the lock: a leave that came first has released the voices already, and a
+	// prepare now would keep this voice loaded while another guild's call goes on.
 	if o.manager.IsConnected(guildID) {
-		o.prepareVoice(guildID)
+		o.prepareVoiceLocked(preparer, guildID)
 	}
 }
 

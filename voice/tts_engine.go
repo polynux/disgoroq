@@ -89,31 +89,33 @@ func (c *EngineTTSClient) ReleaseVoices(ctx context.Context) error {
 
 // engineHealth is the part of the engine's /health that names its voices.
 type engineHealth struct {
-	Voices     []string `json:"voices"`
-	OmniVoices []string `json:"omni_voices"`
+	Voices       []string `json:"voices"`
+	OmniVoices   []string `json:"omni_voices"`
+	DefaultVoice string   `json:"default_voice"`
 }
 
-// Voices implements VoiceLister: the engine's Pocket TTS and OmniVoice voices, sorted, each once.
-func (c *EngineTTSClient) Voices(ctx context.Context) ([]string, error) {
+// Voices implements VoiceLister: the engine's Pocket TTS and OmniVoice voices, sorted, each
+// once, and the engine's own default (its --default-voice).
+func (c *EngineTTSClient) Voices(ctx context.Context) ([]string, string, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/health", nil)
 	if err != nil {
-		return nil, fmt.Errorf("create health request: %w", err)
+		return nil, "", fmt.Errorf("create health request: %w", err)
 	}
 	resp, err := c.controlClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("voice engine unreachable: %w", err)
+		return nil, "", fmt.Errorf("voice engine unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("voice engine returned %d on /health", resp.StatusCode)
+		return nil, "", fmt.Errorf("voice engine returned %d on /health", resp.StatusCode)
 	}
 	var health engineHealth
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&health); err != nil {
-		return nil, fmt.Errorf("decode /health: %w", err)
+		return nil, "", fmt.Errorf("decode /health: %w", err)
 	}
 	voices := slices.Concat(health.Voices, health.OmniVoices)
 	slices.Sort(voices)
-	return slices.Compact(voices), nil
+	return slices.Compact(voices), health.DefaultVoice, nil
 }
 
 // control posts a JSON payload to one of the engine's voice routes and checks the answer.

@@ -95,13 +95,18 @@ func (r *Registry) AddAutocomplete(command string, handler func(e *events.Autoco
 	r.autocompletes[command] = handler
 }
 
-// HandleAutocomplete passes an autocomplete interaction to its command's handler. Suggestions
-// carry no permission check: the command itself is checked when it runs.
+// HandleAutocomplete passes an autocomplete interaction to its command's handler, for those
+// who may use the command; anyone else gets no suggestions.
 func (r *Registry) HandleAutocomplete(e *events.AutocompleteInteractionCreate) {
+	var permissions discord.Permissions
+	if member := e.Member(); member != nil {
+		permissions = member.Permissions
+	}
 	handler, ok := r.autocompletes[e.Data.CommandName]
-	if !ok {
-		logger.Warn("Autocomplete for a command without suggestions",
-			zap.String("command", e.Data.CommandName))
+	if !ok || !r.allowed(e.Data.CommandName, e.User().ID, permissions) {
+		if err := e.AutocompleteResult(nil); err != nil {
+			logger.Error("Failed to answer autocomplete", zap.Error(err))
+		}
 		return
 	}
 	handler(e)

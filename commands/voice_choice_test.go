@@ -1,11 +1,15 @@
 package commands
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/omit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,25 +74,69 @@ func TestRegisterVoiceCommands_VoiceChoice(t *testing.T) {
 	assert.Equal(t, "nom", name.Name)
 	assert.False(t, name.Required)
 	assert.True(t, name.Autocomplete)
+	require.NotNil(t, name.MaxLength)
+	assert.Equal(t, voiceNameMaxLength, *name.MaxLength)
 	_, ok := registry.autocompletes["voice"]
 	assert.True(t, ok, "the voice command answers autocomplete")
 }
 
-// Autocomplete goes to the handler of its command; another command's is ignored.
+// autocomplete is what Discord sends while a member with permissions types an option of
+// command; answered records whether the bot answered it with no suggestions.
+func autocomplete(t *testing.T, command, permissions string) (e *events.AutocompleteInteractionCreate, answered *bool) {
+	t.Helper()
+	raw := fmt.Sprintf(`{"id": "1", "application_id": "2", "type": 4, "token": "t", "version": 1,
+		"channel_id": "444444444444444444", "guild_id": "333333333333333333",
+		"member": {"user": {"id": %q, "username": "u"}, "roles": [], "joined_at": "2024-01-01T00:00:00Z", "permissions": %q},
+		"data": {"id": "5", "name": %q, "type": 1}}`, memberID, permissions, command)
+	var parsed discord.AutocompleteInteraction
+	require.NoError(t, json.Unmarshal([]byte(raw), &parsed))
+	answered = new(bool)
+	return &events.AutocompleteInteractionCreate{
+		AutocompleteInteraction: parsed,
+		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			*answered = true
+			return nil
+		},
+	}, answered
+}
+
+// Autocomplete goes to the handler of its command, for a member who may use the command; a
+// member who may not, or a command without suggestions, gets none.
 func TestRegistryRoutesAutocomplete(t *testing.T) {
 	registry, err := NewRegistry(nil, false, nil, nil)
 	require.NoError(t, err)
+	registry.AddCommand(discord.SlashCommandCreate{
+		Name:                     "voice",
+		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
+	}, nil)
 	var got []string
 	registry.AddAutocomplete("voice", func(e *events.AutocompleteInteractionCreate) {
 		got = append(got, e.Data.CommandName)
 	})
+	manage := fmt.Sprint(int64(discord.PermissionManageMessages))
 
-	autocomplete := func(command string) *events.AutocompleteInteractionCreate {
-		return &events.AutocompleteInteractionCreate{AutocompleteInteraction: discord.AutocompleteInteraction{
-			Data: discord.AutocompleteInteractionData{CommandName: command},
-		}}
-	}
-	registry.HandleAutocomplete(autocomplete("voice"))
-	registry.HandleAutocomplete(autocomplete("prompt"))
+	e, answered := autocomplete(t, "voice", manage)
+	registry.HandleAutocomplete(e)
 	assert.Equal(t, []string{"voice"}, got)
+	assert.False(t, *answered, "the handler answers")
+
+	for _, tc := range []struct{ command, permissions string }{{"voice", "0"}, {"prompt", manage}} {
+		e, answered := autocomplete(t, tc.command, tc.permissions)
+		registry.HandleAutocomplete(e)
+		assert.True(t, *answered, "%s with %s: answered with no suggestions", tc.command, tc.permissions)
+	}
+	assert.Equal(t, []string{"voice"}, got)
+}
+
+// The voice list names 25 voices at most, so that it fits a Discord message.
+func TestVoiceListFitsAMessage(t *testing.T) {
+	assert.Equal(t, "aucune", voiceList(nil, "mia"))
+	assert.Equal(t, "alba, mia (par défaut)", voiceList([]string{"alba", "mia"}, "mia"))
+	many := make([]string, 30)
+	for i := range many {
+		many[i] = fmt.Sprintf("voix%02d", i)
+	}
+	list := voiceList(many, "")
+	assert.Contains(t, list, "voix24, et 5 autres")
+	assert.NotContains(t, list, "voix25")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -240,6 +241,52 @@ func TestAVoiceChosenDuringACallIsPrepared(t *testing.T) {
 	o.VoiceChanged("g3")
 	assert.Equal(t, []string{"chloe"}, tts.prepared)
 	assert.Equal(t, 0, tts.released)
+}
+
+// A voice change whose leave got the lock first prepares nothing: the leave released the
+// voices, and with the bot still in a call in g2, nothing would release this one.
+func TestAVoiceChangeAfterTheLeaveLoadsNothing(t *testing.T) {
+	tts := &preparingTTS{}
+	o := orchestratorInVoice(tts, &recordingRest{})
+	o.repo = testVoiceRepo{voices: map[string]string{"g1": "chloe"}}
+	inVoiceToo(o)
+
+	o.voiceResourcesMu.Lock() // a leave's release under way
+	done := make(chan struct{})
+	go func() {
+		o.VoiceChanged("g1")
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond) // the change waits on the lock
+	delete(o.manager.sessions, "g1")
+	o.voiceResourcesMu.Unlock()
+	<-done
+	assert.Empty(t, tts.prepared)
+}
+
+// listingTTS is a recordingTTS that names its voices and its default.
+type listingTTS struct {
+	recordingTTS
+	engineDefault string
+}
+
+func (l *listingTTS) Voices(ctx context.Context) ([]string, string, error) {
+	return []string{"alba", "chloe", "mia"}, l.engineDefault, nil
+}
+
+// The voice of a guild that chose none: voice.tts.default_voice, else the engine's default.
+func TestTheDefaultVoiceIsTheConfiguredOneElseTheEngines(t *testing.T) {
+	o := orchestratorInVoice(&listingTTS{engineDefault: "alba"}, &recordingRest{})
+	o.config.TTS.DefaultVoice = "mia"
+	voices, defaultVoice, err := o.EngineVoices(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"alba", "chloe", "mia"}, voices)
+	assert.Equal(t, "mia", defaultVoice)
+
+	o.config.TTS.DefaultVoice = ""
+	_, defaultVoice, err = o.EngineVoices(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, "alba", defaultVoice)
 }
 
 // A leave whose release came before the join's prepare: the prepare, finding no voice channel

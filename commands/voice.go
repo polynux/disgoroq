@@ -91,6 +91,7 @@ func RegisterVoiceCommands(registry *Registry, voiceCmds *VoiceCommands) {
 							Name:         "nom",
 							Description:  "La voix à utiliser (vide : voir la voix actuelle et la liste)",
 							Autocomplete: true,
+							MaxLength:    ptr(voiceNameMaxLength),
 						},
 					},
 				},
@@ -535,6 +536,9 @@ func (vc *VoiceCommands) handleDisable(e *events.ApplicationCommandInteractionCr
 // voiceListTimeout bounds the wait for the engine's voices: Discord wants an answer within 3 s.
 const voiceListTimeout = 2 * time.Second
 
+// voiceNameMaxLength bounds a voice name typed in /voice voix, which a refusal repeats.
+const voiceNameMaxLength = 64
+
 // handleVoix handles /voice voix: without a name, the server's voice and the ones to choose
 // from; with one, that voice for the server.
 func (vc *VoiceCommands) handleVoix(e *events.ApplicationCommandInteractionCreate) {
@@ -544,22 +548,25 @@ func (vc *VoiceCommands) handleVoix(e *events.ApplicationCommandInteractionCreat
 		return
 	}
 	guildIDStr := guildID.String()
-	ctx, cancel := context.WithTimeout(context.Background(), voiceListTimeout)
-	defer cancel()
-
-	defaultVoice := vc.orchestrator.DefaultVoice()
-	voices, err := vc.orchestrator.EngineVoices(ctx)
+	listCtx, cancelList := context.WithTimeout(context.Background(), voiceListTimeout)
+	voices, defaultVoice, err := vc.orchestrator.EngineVoices(listCtx)
+	cancelList()
 	if err != nil {
 		logger.Warn("Voice engine did not list its voices", zap.Error(err))
 		vc.respondError(e, "Le moteur vocal ne répond pas : je ne peux pas lister ses voix.")
 		return
 	}
 
+	ctx, cancel := appcontext.Command()
+	defer cancel()
 	name, given := e.SlashCommandInteractionData().OptString("nom")
 	if !given {
+		current := vc.orchestrator.GuildVoice(ctx, guildIDStr)
+		if current == "" {
+			current = defaultVoice
+		}
 		vc.respond(e, fmt.Sprintf("🔊 Voix du serveur : **%s**\nVoix disponibles : %s",
-			voiceLabel(vc.orchestrator.GuildVoice(ctx, guildIDStr), defaultVoice),
-			voiceList(voices, defaultVoice)))
+			voiceLabel(current, defaultVoice), voiceList(voices, defaultVoice)))
 		return
 	}
 	store, ok := voiceChoice(name, defaultVoice, voices)
@@ -580,7 +587,11 @@ func (vc *VoiceCommands) handleVoix(e *events.ApplicationCommandInteractionCreat
 	}
 	// In a call, the new voice gets ready now rather than on the next reply.
 	go vc.orchestrator.VoiceChanged(guildIDStr)
-	vc.respond(e, fmt.Sprintf("✅ Voix du serveur : **%s**", voiceLabel(vc.orchestrator.GuildVoice(ctx, guildIDStr), defaultVoice)))
+	chosen := store
+	if chosen == "" {
+		chosen = defaultVoice
+	}
+	vc.respond(e, fmt.Sprintf("✅ Voix du serveur : **%s**", voiceLabel(chosen, defaultVoice)))
 }
 
 // voiceAutocomplete suggests the engine's voices for /voice voix.
@@ -589,18 +600,18 @@ func (vc *VoiceCommands) voiceAutocomplete(e *events.AutocompleteInteractionCrea
 	if vc.orchestrator != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), voiceListTimeout)
 		defer cancel()
-		voices, err := vc.orchestrator.EngineVoices(ctx)
+		voices, defaultVoice, err := vc.orchestrator.EngineVoices(ctx)
 		if err != nil {
 			logger.Warn("Voice engine did not list its voices", zap.Error(err))
 		}
-		choices = voiceSuggestions(voices, e.Data.String("nom"), vc.orchestrator.DefaultVoice())
+		choices = voiceSuggestions(voices, e.Data.String("nom"), defaultVoice)
 	}
 	if err := e.AutocompleteResult(choices); err != nil {
 		logger.Error("Failed to answer voice autocomplete", zap.Error(err))
 	}
 }
 
-// maxAutocompleteChoices is the most suggestions Discord shows.
+// maxAutocompleteChoices is the most suggestions Discord shows; a voice list names as many.
 const maxAutocompleteChoices = 25
 
 // voiceChoice checks a voice name against the engine's voices. It returns the name to store,
@@ -646,14 +657,17 @@ func voiceLabel(voice, defaultVoice string) string {
 	}
 }
 
-// voiceList names the voices to choose from, in one line.
+// voiceList names the voices to choose from, in one line that fits a Discord message.
 func voiceList(voices []string, defaultVoice string) string {
 	if len(voices) == 0 {
 		return "aucune"
 	}
-	labels := make([]string, len(voices))
-	for i, voice := range voices {
-		labels[i] = voiceLabel(voice, defaultVoice)
+	labels := make([]string, 0, min(len(voices), maxAutocompleteChoices)+1)
+	for _, voice := range voices[:min(len(voices), maxAutocompleteChoices)] {
+		labels = append(labels, voiceLabel(voice, defaultVoice))
+	}
+	if len(voices) > maxAutocompleteChoices {
+		labels = append(labels, fmt.Sprintf("et %d autres", len(voices)-maxAutocompleteChoices))
 	}
 	return strings.Join(labels, ", ")
 }
@@ -672,8 +686,9 @@ func (vc *VoiceCommands) respond(e *events.ApplicationCommandInteractionCreate, 
 
 func (vc *VoiceCommands) respondError(e *events.ApplicationCommandInteractionCreate, message string) {
 	err := e.CreateMessage(discord.MessageCreate{
-		Content: "❌ " + message,
-		Flags:   discord.MessageFlagEphemeral,
+		Content:         "❌ " + message,
+		Flags:           discord.MessageFlagEphemeral,
+		AllowedMentions: &discord.AllowedMentions{Parse: []discord.AllowedMentionType{}},
 	})
 	if err != nil {
 		logger.Error("Failed to respond with error", zap.Error(err))

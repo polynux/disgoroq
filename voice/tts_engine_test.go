@@ -233,7 +233,7 @@ func TestEngineClientPreparesAndReleasesVoices(t *testing.T) {
 }
 
 // The engine's voices come from its /health: the Pocket TTS ones and the OmniVoice ones, in
-// one sorted list; an engine that fails says so.
+// one sorted list, with the engine's default; an engine that fails says so.
 func TestEngineClientListsTheVoices(t *testing.T) {
 	status := http.StatusOK
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -246,11 +246,12 @@ func TestEngineClientListsTheVoices(t *testing.T) {
 	t.Cleanup(server.Close)
 	client := newTestEngineClient(server.URL, "mia")
 
-	voices, err := client.Voices(context.Background())
+	voices, engineDefault, err := client.Voices(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, []string{"alba", "chloe", "marius", "mia"}, voices)
+	assert.Equal(t, "alba", engineDefault)
 
 	status = http.StatusInternalServerError
-	_, err = client.Voices(context.Background())
+	_, _, err = client.Voices(context.Background())
 	assert.Error(t, err)
 }
