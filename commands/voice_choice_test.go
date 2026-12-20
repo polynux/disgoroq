@@ -81,7 +81,7 @@ func TestRegisterVoiceCommands_VoiceChoice(t *testing.T) {
 }
 
 // autocomplete is what Discord sends while a member with permissions types an option of
-// command; answered records whether the bot answered it with no suggestions.
+// command; answered records whether the bot answered it, with an empty list of suggestions.
 func autocomplete(t *testing.T, command, permissions string) (e *events.AutocompleteInteractionCreate, answered *bool) {
 	t.Helper()
 	raw := fmt.Sprintf(`{"id": "1", "application_id": "2", "type": 4, "token": "t", "version": 1,
@@ -94,6 +94,9 @@ func autocomplete(t *testing.T, command, permissions string) (e *events.Autocomp
 	return &events.AutocompleteInteractionCreate{
 		AutocompleteInteraction: parsed,
 		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			raw, err := json.Marshal(data)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"choices": []}`, string(raw), "Discord wants a list, even an empty one")
 			*answered = true
 			return nil
 		},

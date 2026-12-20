@@ -104,7 +104,7 @@ func (r *Registry) HandleAutocomplete(e *events.AutocompleteInteractionCreate) {
 	}
 	handler, ok := r.autocompletes[e.Data.CommandName]
 	if !ok || !r.allowed(e.Data.CommandName, e.User().ID, permissions) {
-		if err := e.AutocompleteResult(nil); err != nil {
+		if err := e.AutocompleteResult([]discord.AutocompleteChoice{}); err != nil {
 			logger.Error("Failed to answer autocomplete", zap.Error(err))
 		}
 		return

@@ -258,7 +258,9 @@ func TestAVoiceChangeAfterTheLeaveLoadsNothing(t *testing.T) {
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond) // the change waits on the lock
+	o.manager.mu.Lock()
 	delete(o.manager.sessions, "g1")
+	o.manager.mu.Unlock()
 	o.voiceResourcesMu.Unlock()
 	<-done
 	assert.Empty(t, tts.prepared)
