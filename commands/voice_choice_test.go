@@ -38,6 +38,11 @@ func TestVoiceSuggestions(t *testing.T) {
 		discord.AutocompleteChoiceString{Name: "mia (par défaut)", Value: "mia"},
 	}, choices)
 
+	choices = voiceSuggestions([]string{"Chloe", "alba"}, "chl", "mia")
+	assert.Equal(t, []discord.AutocompleteChoice{
+		discord.AutocompleteChoiceString{Name: "Chloe", Value: "Chloe"},
+	}, choices)
+
 	choices = voiceSuggestions([]string{"alba", "marius"}, "", "mia")
 	assert.Equal(t, []discord.AutocompleteChoice{
 		discord.AutocompleteChoiceString{Name: "alba", Value: "alba"},

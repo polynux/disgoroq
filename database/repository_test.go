@@ -993,4 +993,8 @@ func TestRepository_VoiceTTSVoice(t *testing.T) {
 	require.NoError(t, repo.DeleteVoiceConfig(ctx, "g1"))
 	_, ok = repo.GetVoiceTTSVoice(ctx, "g1")
 	assert.False(t, ok)
+	// An empty value names no voice: the default one applies.
+	require.NoError(t, repo.SetVoiceTTSVoice(ctx, "g1", ""))
+	_, ok = repo.GetVoiceTTSVoice(ctx, "g1")
+	assert.False(t, ok)
 }
